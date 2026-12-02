@@ -17,6 +17,8 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 mod bag;
+mod big;
+mod bighist;
 mod calc;
 mod clipx;
 mod cui;
@@ -40,6 +42,8 @@ pub use terrain::world_override;
 /// The most positions one command looks at, whatever `max_blocks` says: a bigger region is a
 /// mistake that would hold the server thread for minutes.
 pub const SCAN_LIMIT: u64 = 10_000_000;
+
+use big::{BigJob, BigKind, BIG_LIMIT};
 
 /// Every `worldedit.*` node a command, a tool or a brush can need (`permission_node`, the wand, the navigation
 /// wand). The glue asks the permission system which of them a player holds (`Actor::granted`).
@@ -1337,6 +1341,21 @@ pub struct Engine {
     pub paste_base: String,
     /// The inventory change and the blocks missing from a bag edit, by player, until `take_bag` hands them over.
     bag: HashMap<u128, (std::collections::BTreeMap<String, i64>, std::collections::BTreeMap<String, u32>)>,
+    /// Edits bigger than `one_go` blocks, worked off in sections tick by tick (`engine/big.rs`).
+    big: Vec<BigJob>,
+    /// Chat lines for players (progress of big edits), handed to the glue by `take_messages`.
+    outbox: Vec<(u128, String)>,
+    /// Edits up to this many blocks run in one go; bigger plain cuboids are sectioned.
+    pub one_go: u64,
+    /// Lines for the server log (`take_log_lines`).
+    log_lines: Vec<String>,
+    /// The undo histories of big edits, by player, oldest first; the big undos running; where the files are.
+    big_hist: HashMap<u128, Vec<bighist::BigHist>>,
+    big_undo: Vec<bighist::BigUndo>,
+    big_dir: PathBuf,
+    big_cleaned: bool,
+    big_seq: u64,
+    big_engine: u64,
 }
 
 impl Default for Engine {
@@ -1361,6 +1380,16 @@ impl Engine {
             changed_now: 0,
             paste_base: crate::horizon_worldedit_core::paste::SERVICE.to_owned(),
             bag: HashMap::new(),
+            big: Vec::new(),
+            outbox: Vec::new(),
+            one_go: SCAN_LIMIT,
+            log_lines: Vec::new(),
+            big_hist: HashMap::new(),
+            big_undo: Vec::new(),
+            big_dir: PathBuf::new(),
+            big_cleaned: false,
+            big_seq: 0,
+            big_engine: 0,
         }
     }
 
@@ -1372,6 +1401,11 @@ impl Engine {
     pub fn closed(&mut self) {
         self.sessions.clear();
         self.queue.clear();
+        self.big.clear();
+        self.big_undo.clear();
+        self.big_hist.clear();
+        self.outbox.clear();
+        self.log_lines.clear();
         self.last_click.clear();
     }
 
@@ -1457,6 +1491,7 @@ impl Engine {
 
     /// A typed command (`set stone`, `//set stone`, `rotate 90`).
     pub fn command(&mut self, world: &mut dyn World, actor: &Actor, line: &str, env: &Env) -> Reply {
+        self.set_big_dir(env);
         self.now_ms = env.now_ms;
         self.changed_now = 0;
         let started = std::time::Instant::now();
@@ -1565,6 +1600,9 @@ impl Engine {
             name.as_str(),
             "we" | "worldedit" | "wand" | "pos" | "toggleeditwand" | "pos1" | "pos2" | "hpos1" | "hpos2" | "sel" | "desel" | "size" | "expand" | "contract" | "shift" | "outset" | "inset" | "chunk" | "count" | "distr" | "copy" | "rot" | "flip" | "clearclipboard" | "clearhistory" | "schem" | "schematic" | "brush" | "br" | "mask" | "material" | "range" | "brushsize" | "tracemask" | "superpickaxe" | "togglepickaxe" | "none" | "tool" | "help" | "limit" | "gmask" | "toggleplace" | "placement" | "searchitem" | "calc" | "trim" | "chunkinfo" | "listchunks" | "biomelist" | "biomeinfo" | "world" | "butcher" | "remove" | "timeout" | "fast" | "perf" | "reorder" | "drawsel" | "watchdog" | "registry" | "snapshot"
         );
+        if writes && name != "undo" && self.big_busy(actor.uuid) {
+            return Reply::err("Your big edit is still running; //undo stops it".into());
+        }
         if writes && self.queue.busy(actor.uuid) {
             return Reply::err("Your last edit is still being written; wait a moment".into());
         }
@@ -1652,6 +1690,7 @@ impl Engine {
             }
             "undo" | "redo" => self.history(world, actor, name == "undo", &args),
             "clearhistory" => {
+                self.drop_big_history(actor.uuid);
                 let s = self.sessions.get(actor.uuid);
                 s.undo.clear();
                 s.redo.clear();
@@ -1806,6 +1845,9 @@ impl Engine {
 
     /// The writes still queued for `dimension`, this tick's share; the players whose edits finished.
     pub fn tick(&mut self, world: &mut dyn World, dimension: &str) -> Vec<u128> {
+        if !self.big.is_empty() || !self.big_undo.is_empty() {
+            self.tick_big(world, dimension);
+        }
         if self.queue.is_empty() {
             return Vec::new();
         }
@@ -1823,10 +1865,15 @@ impl Engine {
 
     /// The selection, cut to the build height and within the scan limit.
     fn region(&mut self, world: &dyn World, actor: &Actor) -> Result<Cuboid, String> {
+        self.region_up_to(world, actor, self.one_go)
+    }
+
+    /// [`Engine::region`] with its own scan limit (`BIG_LIMIT` for the edits that can be sectioned).
+    fn region_up_to(&mut self, world: &dyn World, actor: &Actor, scan_limit: u64) -> Result<Cuboid, String> {
         let c = self.sessions.get(actor.uuid).selection(&actor.dimension)?;
         let c = c.clamp_y(world.min_y(), world.max_y()).ok_or("The selection is outside the build height")?;
         let max = self.max_blocks(actor);
-        let limit = if max >= 0 { (max as u64).min(SCAN_LIMIT) } else { SCAN_LIMIT };
+        let limit = if max >= 0 { (max as u64).min(scan_limit) } else { scan_limit };
         if c.volume() > limit {
             return Err(if max >= 0 && limit == max as u64 {
                 format!("Max blocks changed in an operation reached ({limit}).")
@@ -2227,8 +2274,17 @@ impl Engine {
     }
 
     fn fill(&mut self, world: &mut dyn World, actor: &Actor, name: &str, args: &Args) -> R {
-        let c = self.region(world, actor)?;
+        let c = self.region_up_to(world, actor, if name == "center" { self.one_go } else { BIG_LIMIT })?;
         let pattern = self.need_pattern(world, actor, args, 0, name)?;
+        if c.volume() > self.one_go {
+            self.big_needs_plain_cuboid(actor, &c)?;
+            let kind = match name {
+                "walls" => BigKind::Walls,
+                "faces" | "outline" => BigKind::Faces,
+                _ => BigKind::Set,
+            };
+            return self.start_big(world, actor, kind, c, pattern);
+        }
         let salt = self.salt(actor);
         let shape = self.shape_of(actor);
         let ops: Vec<(Pos, StateId)> = match (&shape, name) {
@@ -2252,7 +2308,7 @@ impl Engine {
     }
 
     fn replace(&mut self, world: &mut dyn World, actor: &Actor, args: &Args) -> R {
-        let c = self.region(world, actor)?;
+        let c = self.region_up_to(world, actor, BIG_LIMIT)?;
         // `//replace <to>` replaces every block that isn't air; `//replace <from> <to>` only `from`.
         let (mask, to) = match (args.get(0), args.get(1)) {
             (Some(to), None) => (Mask::existing(), to),
@@ -2260,6 +2316,10 @@ impl Engine {
             _ => return Err(usage("replace")),
         };
         let pattern = self.pattern(world, actor, Some(to))?;
+        if c.volume() > self.one_go {
+            self.big_needs_plain_cuboid(actor, &c)?;
+            return self.start_big(world, actor, BigKind::Replace(mask), c, pattern);
+        }
         let salt = self.salt(actor);
         let shape = self.shape_of(actor);
         let ops: Vec<(Pos, StateId)> = Self::shape_positions(&shape, &c).into_iter().filter(|&p| world.get(p).is_some_and(|s| mask.hits_at(world, p, s))).map(|p| (p, pattern.pick_with(&*world, salt, p))).collect();
@@ -2823,6 +2883,14 @@ impl Engine {
     }
 
     fn history(&mut self, world: &mut dyn World, actor: &Actor, undo: bool, args: &Args) -> R {
+        if undo && args.get(0).is_none() {
+            if let Some(line) = self.stop_big(world, actor.uuid) {
+                return Ok(vec![line]);
+            }
+            if self.big_is_newest(actor.uuid) {
+                return self.start_big_undo(actor);
+            }
+        }
         // A first word that is no number is a player name (`/undo help`: no such session).
         let first_is_name = args.get(0).is_some_and(|w| w.parse::<i64>().is_err());
         let times = if first_is_name { 1 } else { args.int(0, 1)?.max(1) };
@@ -3355,7 +3423,7 @@ impl Engine {
         if let Err(e) = self.permitted(actor, Some(node)).and(self.allowed(actor)) {
             return Some(Reply::err(e));
         }
-        if self.queue.busy(actor.uuid) {
+        if self.queue.busy(actor.uuid) || self.big_busy(actor.uuid) {
             return Some(Reply::err("Your last edit is still being written; wait a moment".into()));
         }
         // The block in sight (`/range`, `/tracemask`), or the one that was clicked when the item has neither.

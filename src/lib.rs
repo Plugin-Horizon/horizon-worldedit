@@ -489,6 +489,14 @@ fn hidden_words(root: &str, command: &str) -> Vec<&'static str> {
 
 /// The level the editor edits, as the core's `World`. Built per call from the host, since the host
 /// is borrowed for the duration of the edit.
+/// The mod's own chunk ticket controller (made in `register`): big edits hold the chunks they work on through it.
+static CONTROLLER: std::sync::OnceLock<mod_api::TicketController> = std::sync::OnceLock::new();
+
+thread_local! {
+    /// The chunk requests of the big edits, by level and chunk.
+    static HELD: RefCell<HashMap<(String, i32, i32), (Option<mod_api::ChunkRequestTicket>, u32)>> = RefCell::new(HashMap::new());
+}
+
 struct GameWorld<'h> {
     host: &'h mut dyn ServerHost,
     level: LevelRef,
@@ -521,6 +529,98 @@ impl we::World for GameWorld<'_> {
 
     fn max_y(&self) -> i32 {
         self.min_y + self.height - 1
+    }
+
+    fn hold_chunks(&mut self, chunks: &[[i32; 2]]) {
+        let Some(controller) = CONTROLLER.get().copied() else { return };
+        for &[x, z] in chunks {
+            let key = (self.dimension.clone(), x, z);
+            // A chunk asked for twice is held once and given back when the last one lets go.
+            let (held, count) = HELD.with(|h| h.borrow().get(&key).map(|(t, n)| (t.is_some(), *n))).unwrap_or((false, 0));
+            let ticket = if held { None } else { self.level.request_chunk(&mut *self.host, [x, z], controller, true) };
+            HELD.with(|h| {
+                let mut h = h.borrow_mut();
+                let entry = h.entry(key).or_insert((None, 0));
+                entry.1 = count + 1;
+                if ticket.is_some() {
+                    entry.0 = ticket;
+                }
+            });
+        }
+    }
+
+    fn chunks_ready(&mut self, chunks: &[[i32; 2]]) -> bool {
+        let Some(controller) = CONTROLLER.get().copied() else { return true };
+        let mut all = true;
+        for &[x, z] in chunks {
+            let key = (self.dimension.clone(), x, z);
+            let mut ticket = HELD.with(|h| h.borrow().get(&key).and_then(|(t, _)| *t));
+            if ticket.is_none() {
+                // The request was refused when it was made (a full table): ask again now.
+                ticket = self.level.request_chunk(&mut *self.host, [x, z], controller, true);
+                HELD.with(|h| {
+                    if let Some(e) = h.borrow_mut().get_mut(&key) {
+                        e.0 = ticket;
+                    }
+                });
+            }
+            all &= ticket.is_some_and(|t| !matches!(t.state(&*self.host), Some(mod_api::ChunkTicketState::Pending)));
+        }
+        all
+    }
+
+    fn release_chunks(&mut self, chunks: &[[i32; 2]]) {
+        for &[x, z] in chunks {
+            let key = (self.dimension.clone(), x, z);
+            let gone = HELD.with(|h| {
+                let mut h = h.borrow_mut();
+                let Some(e) = h.get_mut(&key) else { return None };
+                e.1 = e.1.saturating_sub(1);
+                if e.1 == 0 { h.remove(&key) } else { None }
+            });
+            if let Some((Some(ticket), _)) = gone {
+                ticket.release(&mut *self.host);
+            }
+        }
+    }
+
+    fn relight_chunks(&mut self, chunks: &[[i32; 2]]) -> bool {
+        for piece in chunks.chunks(128) {
+            match self.level.relight_chunks(&mut *self.host, piece) {
+                Ok(_) => {}
+                // The game's light queue is full: the next tick asks again.
+                Err(mod_api::ChunkRefusal::TooManyChunks { .. }) => return false,
+                Err(_) => return true,
+            }
+        }
+        true
+    }
+
+    fn fill_columns(&mut self, runs: &[(i32, i32, i32, u32)], state: we::StateId, only: Option<&str>) -> Option<u64> {
+        let palette = vec![host_state(state)?];
+        let mut filters = Vec::new();
+        if let Some(name) = only {
+            let meta = self.host.block_states();
+            let key = self.host.block_state_id(name)?.block();
+            filters.push(mod_api::StatePredicate::block(&meta, key, &[]).ok()?);
+        }
+        if runs.is_empty() {
+            return Some(0);
+        }
+        let only = (!filters.is_empty()).then_some(0);
+        let edit = BlockEdit {
+            palette,
+            filters,
+            runs: runs.iter().map(|&(x, z, y, height)| BlockRun { x, z, y, height, surface: None, block: 0, only }).collect(),
+            ..Default::default()
+        };
+        match self.host.edit_blocks(&self.dimension, &edit) {
+            Ok(n) => Some(n),
+            Err(e) => {
+                log(&format!("native fill refused ({e})"));
+                None
+            }
+        }
     }
 
     fn describe(&self, state: we::StateId) -> we::BlockState {
@@ -1065,6 +1165,7 @@ impl Hooks for Mod {
     }
 
     fn register(&self, r: &mut dyn Registrar, _: &RegistrationContext) {
+        let _ = CONTROLLER.set(r.register_ticket_controller("edits", false));
         for (name, kind, greedy) in [
             ("pattern", ArgKind::Pattern, false),
             ("pattern_text", ArgKind::Pattern, true),
@@ -1372,6 +1473,15 @@ impl Hooks for Mod {
         for uuid in done {
             if let Some(player) = player_by_uuid(&*host, uuid) {
                 let _ = player.tell(&mut *host, Text::literal("Your edit is written"));
+            }
+        }
+        for line in we::with(|e| e.take_log_lines()) {
+            log(&line);
+        }
+        // Progress of the big, sectioned edits.
+        for (uuid, text) in we::with(|e| e.take_messages()) {
+            if let Some(player) = player_by_uuid(&*host, uuid) {
+                let _ = player.tell(&mut *host, Text::literal(text));
             }
         }
     }

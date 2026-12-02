@@ -35,6 +35,9 @@ pub struct EntityData {
 /// A block state id, as the game's registry numbers them.
 pub type StateId = u32;
 
+/// What `World::read_runs` answers for a block it could not read.
+pub const UNKNOWN_STATE: StateId = StateId::MAX;
+
 pub trait World {
     /// The block at `p`, `None` where the chunk isn't loaded or `p` is outside the build height.
     /// An edit never loads a chunk.
@@ -52,6 +55,35 @@ pub trait World {
     }
     /// Writes `writes` (each one differs from what is there), and says how many changed.
     fn write(&mut self, writes: &[(Pos, StateId)]) -> usize;
+    /// Asks the game to load these chunks (x, z) and keep them until `release_chunks`, generating one the save lacks. Never
+    /// waits: `chunks_ready` says when they are there. A game that cannot do this leaves it out (every chunk it has counts).
+    fn hold_chunks(&mut self, _chunks: &[[i32; 2]]) {}
+    /// Whether every one of `chunks` is loaded. A chunk that cannot be held (outside the world) counts as ready: there is
+    /// nothing to wait for.
+    fn chunks_ready(&mut self, _chunks: &[[i32; 2]]) -> bool {
+        true
+    }
+    /// Has the game light these chunks again (and the ring around them) after a big edit changed their blocks. `true` once it is
+    /// queued, or when there is nothing to do; `false` when the game's light queue is full, then ask again on a later tick.
+    fn relight_chunks(&mut self, _chunks: &[[i32; 2]]) -> bool {
+        true
+    }
+    /// Gives back what `hold_chunks` held.
+    fn release_chunks(&mut self, _chunks: &[[i32; 2]]) {}
+    /// The block states along these runs `(x, z, y, height)`, run after run, bottom to top: the old blocks a big edit keeps for
+    /// `//undo`. A block in a chunk that is not loaded reads as `UNKNOWN_STATE`. `None` where the game cannot do it in bulk.
+    fn read_runs(&mut self, _runs: &[(i32, i32, i32, u32)]) -> Option<Vec<StateId>> {
+        None
+    }
+    /// Writes runs with a state each, `(x, z, y, height, state)`; how many blocks changed, `None` where the game cannot.
+    fn write_runs(&mut self, _runs: &[(i32, i32, i32, u32, StateId)]) -> Option<u64> {
+        None
+    }
+    /// Fills whole columns natively: each run is `(x, z, y, height)` and becomes `state` (only the blocks named `only`, when
+    /// given). How many blocks changed; `None` where the game cannot do it, then the caller writes block by block.
+    fn fill_columns(&mut self, _runs: &[(i32, i32, i32, u32)], _state: StateId, _only: Option<&str>) -> Option<u64> {
+        None
+    }
     /// The name of the world folder the level is saved in (`world`), which `/snapshot` looks its backups up by.
     fn name(&self) -> String {
         "world".to_owned()
@@ -241,6 +273,18 @@ pub mod fake {
         /// How many `write` calls there were, and how many blocks they carried.
         pub write_calls: usize,
         pub written: usize,
+        /// Whether `fill_columns` works, how many of its calls there were, the chunks held now and in all, and how many
+        /// `chunks_ready` questions still get "not yet".
+        pub native: bool,
+        pub fill_calls: usize,
+        pub held: std::collections::BTreeMap<[i32; 2], u32>,
+        /// The chunks `relight_chunks` took, and how many calls it still refuses (a full light queue).
+        pub relit: std::collections::BTreeSet<[i32; 2]>,
+        pub relight_refuse: u32,
+        pub held_ever: usize,
+        pub not_ready: u32,
+        /// After this many "ready" answers every `chunks_ready` says "not yet".
+        pub stall_after: Option<u32>,
     }
 
     impl Default for FakeWorld {
@@ -287,7 +331,7 @@ pub mod fake {
             for t in ["bottom", "top", "double"] {
                 states.push(BlockState::new("minecraft:stone_slab", &[("type", t), ("waterlogged", "false")]));
             }
-            Self { states, blocks: HashMap::new(), min_y: -64, max_y: 319, unloaded: Vec::new(), entities: HashMap::new(), mobs: Vec::new(), mob_data: Vec::new(), spawned: Vec::new(), planted: Vec::new(), structures: Vec::new(), used: Vec::new(), side_effects: Vec::new(), biomes: HashMap::new(), write_calls: 0, written: 0 }
+            Self { states, blocks: HashMap::new(), min_y: -64, max_y: 319, unloaded: Vec::new(), entities: HashMap::new(), mobs: Vec::new(), mob_data: Vec::new(), spawned: Vec::new(), planted: Vec::new(), structures: Vec::new(), used: Vec::new(), side_effects: Vec::new(), biomes: HashMap::new(), write_calls: 0, written: 0, native: false, fill_calls: 0, held: std::collections::BTreeMap::new(), relit: std::collections::BTreeSet::new(), relight_refuse: 0, held_ever: 0, not_ready: 0, stall_after: None }
         }
         pub fn id(&self, spec: &str) -> StateId {
             self.resolve(&BlockState::parse(spec).unwrap()).unwrap_or_else(|| panic!("no state {spec}"))
@@ -446,6 +490,108 @@ pub mod fake {
                 }
             }
             writes.len()
+        }
+        fn read_runs(&mut self, runs: &[(i32, i32, i32, u32)]) -> Option<Vec<StateId>> {
+            if !self.native {
+                return None;
+            }
+            let mut out = Vec::new();
+            for &(x, z, y, h) in runs {
+                for y in y..y + h as i32 {
+                    out.push(self.get([x, y, z]).unwrap_or(UNKNOWN_STATE));
+                }
+            }
+            Some(out)
+        }
+        fn write_runs(&mut self, runs: &[(i32, i32, i32, u32, StateId)]) -> Option<u64> {
+            if !self.native {
+                return None;
+            }
+            let mut changed = 0;
+            for &(x, z, y, h, state) in runs {
+                for y in y..y + h as i32 {
+                    let p = [x, y, z];
+                    if self.get(p).is_none_or(|old| old == state) {
+                        continue;
+                    }
+                    if state == 0 {
+                        self.blocks.remove(&p);
+                    } else {
+                        self.blocks.insert(p, state);
+                    }
+                    changed += 1;
+                }
+            }
+            Some(changed)
+        }
+        fn hold_chunks(&mut self, chunks: &[[i32; 2]]) {
+            for c in chunks {
+                // Holding a chunk loads it.
+                self.unloaded.retain(|u| [u.0, u.1] != *c);
+                let n = self.held.entry(*c).or_insert(0);
+                if *n == 0 {
+                    self.held_ever += 1;
+                }
+                *n += 1;
+            }
+        }
+        fn chunks_ready(&mut self, chunks: &[[i32; 2]]) -> bool {
+            let missing: Vec<_> = chunks.iter().filter(|c| !self.held.contains_key(*c)).collect();
+            assert!(missing.is_empty(), "asked about chunks that are not held: {} of {} missing, first {:?}; held now {}", missing.len(), chunks.len(), missing.first(), self.held.len());
+            if self.not_ready > 0 {
+                self.not_ready -= 1;
+                return false;
+            }
+            match self.stall_after {
+                Some(0) => false,
+                Some(n) => {
+                    self.stall_after = Some(n - 1);
+                    true
+                }
+                None => true,
+            }
+        }
+        fn relight_chunks(&mut self, chunks: &[[i32; 2]]) -> bool {
+            if self.relight_refuse > 0 {
+                self.relight_refuse -= 1;
+                return false;
+            }
+            self.relit.extend(chunks.iter().copied());
+            true
+        }
+        fn release_chunks(&mut self, chunks: &[[i32; 2]]) {
+            for c in chunks {
+                if let Some(n) = self.held.get_mut(c) {
+                    *n -= 1;
+                    if *n == 0 {
+                        self.held.remove(c);
+                    }
+                }
+            }
+        }
+        fn fill_columns(&mut self, runs: &[(i32, i32, i32, u32)], state: StateId, only: Option<&str>) -> Option<u64> {
+            if !self.native {
+                return None;
+            }
+            self.fill_calls += 1;
+            let only = only.map(|n| self.id(n));
+            let mut changed = 0;
+            for &(x, z, y, height) in runs {
+                for y in y..y + height as i32 {
+                    let p = [x, y, z];
+                    let Some(old) = self.get(p) else { continue };
+                    if old == state || only.is_some_and(|o| o != old) {
+                        continue;
+                    }
+                    if state == 0 {
+                        self.blocks.remove(&p);
+                    } else {
+                        self.blocks.insert(p, state);
+                    }
+                    changed += 1;
+                }
+            }
+            Some(changed)
         }
     }
 }

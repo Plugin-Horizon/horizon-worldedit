@@ -1824,3 +1824,121 @@ fn butcher_and_remove_are_single_slash_commands() {
         assert!(!crate::horizon_worldedit_core::engine::form_allows(&format!("/{c} 5"), true), "{c}");
     }
 }
+
+/// Runs the engine's ticks until the big edits are done; the chat lines they said.
+fn finish_big(e: &mut Engine, w: &mut FakeWorld) -> Vec<String> {
+    finish_until(e, w, "Operation completed")
+}
+
+fn finish_until(e: &mut Engine, w: &mut FakeWorld, start: &str) -> Vec<String> {
+    let mut said = Vec::new();
+    for _ in 0..100_000 {
+        e.tick(w, "minecraft:overworld");
+        said.extend(e.take_messages().into_iter().map(|(_, t)| t));
+        if said.iter().any(|t| t.starts_with(start)) {
+            break;
+        }
+    }
+    said
+}
+
+#[test]
+fn a_selection_over_the_one_go_limit_is_worked_off_in_tiles() {
+    for native in [false, true] {
+        let mut e = Engine::new(Config::default());
+        e.one_go = 100;
+        let mut w = FakeWorld::new();
+        w.native = native;
+        let a = actor(1);
+        // 200 x 10 x 200 blocks: 2 x 2 tiles of 8 chunks (the tiles are aligned to 128 blocks).
+        run(&mut e, &mut w, &a, "//pos1 0,0,0");
+        run(&mut e, &mut w, &a, "//pos2 199,9,199");
+        let started = run(&mut e, &mut w, &a, "//set stone");
+        assert!(started.contains("Big edit started: 400000 blocks in 4 tiles"), "{started}");
+        assert_eq!(w.count("stone"), 0);
+        assert!(fails(&mut e, &mut w, &a, "//set dirt").contains("still running"));
+        w.not_ready = 3;
+        let said = finish_big(&mut e, &mut w);
+        assert!(said.last().unwrap().starts_with("Operation completed (400000 blocks affected)"), "{said:?}");
+        assert_eq!(w.count("stone"), 400_000);
+        assert!(w.held.is_empty(), "chunks still held: {:?}", w.held);
+        assert!(w.held_ever >= 13 * 13);
+        assert!((0..13).all(|x| (0..13).all(|z| w.relit.contains(&[x, z]))), "light was not asked for every chunk");
+        assert_eq!(w.fill_calls > 0, native);
+        run(&mut e, &mut w, &a, "//replace stone dirt");
+        finish_big(&mut e, &mut w);
+        assert_eq!((w.count("stone"), w.count("dirt")), (0, 400_000));
+        run(&mut e, &mut w, &a, "//walls glass");
+        finish_big(&mut e, &mut w);
+        assert_eq!(w.count("glass"), 400_000 - 198 * 198 * 10);
+        run(&mut e, &mut w, &a, "//faces sand");
+        finish_big(&mut e, &mut w);
+        assert_eq!((w.count("sand"), w.count("glass"), w.count("dirt")), (400_000 - 198 * 198 * 8, 0, 198 * 198 * 8));
+        assert!(w.held.is_empty());
+        // //undo takes the big edits back, newest first, tile by tile.
+        let undo = |e: &mut Engine, w: &mut FakeWorld| {
+            assert!(run(e, w, &a, "//undo").contains("Big undo started"));
+            assert!(fails(e, w, &a, "//set dirt").contains("still running"));
+            let said = finish_until(e, w, "Undid the big edit");
+            assert!(said.last().unwrap().starts_with("Undid the big edit (") , "{said:?}");
+            assert!(w.held.is_empty(), "chunks still held: {:?}", w.held);
+        };
+        undo(&mut e, &mut w);
+        assert_eq!((w.count("sand"), w.count("glass"), w.count("dirt")), (0, 400_000 - 198 * 198 * 10, 198 * 198 * 10));
+        undo(&mut e, &mut w);
+        assert_eq!((w.count("glass"), w.count("dirt")), (0, 400_000));
+        undo(&mut e, &mut w);
+        assert_eq!((w.count("dirt"), w.count("stone")), (0, 400_000));
+        undo(&mut e, &mut w);
+        assert_eq!(w.count("stone"), 0);
+        assert!(fails(&mut e, &mut w, &a, "//undo").contains("Nothing"));
+        // //undo while an edit runs stops it; the next one takes back what it wrote.
+        w.stall_after = Some(1);
+        run(&mut e, &mut w, &a, "//set stone");
+        for _ in 0..3 {
+            e.tick(&mut w, "minecraft:overworld");
+        }
+        assert!(!w.held.is_empty());
+        assert!(w.count("stone") > 0 && w.count("stone") < 400_000, "{}", w.count("stone"));
+        let stopped = run(&mut e, &mut w, &a, "//undo");
+        assert!(stopped.starts_with("Stopped the big edit"), "{stopped}");
+        assert!(w.held.is_empty());
+        w.stall_after = None;
+        undo(&mut e, &mut w);
+        assert_eq!(w.count("stone"), 0);
+        assert!(fails(&mut e, &mut w, &a, "//undo").contains("Nothing"));
+    }
+}
+
+#[test]
+fn a_big_edit_loads_the_chunks_it_needs() {
+    let mut e = Engine::new(Config::default());
+    e.one_go = 100;
+    let mut w = FakeWorld::new();
+    let a = actor(1);
+    run(&mut e, &mut w, &a, "//pos1 0,0,0");
+    run(&mut e, &mut w, &a, "//pos2 63,9,63");
+    // Chunk (3, 3) is not loaded: the edit asks for it and fills it too.
+    w.unloaded.push((3, 3));
+    // The game's light queue is full for a while: the light is asked for again on the next ticks.
+    w.relight_refuse = 5;
+    run(&mut e, &mut w, &a, "//set stone");
+    finish_big(&mut e, &mut w);
+    assert_eq!(w.count("stone"), 64 * 64 * 10);
+    assert!((0..4).all(|x| (0..4).all(|z| w.relit.contains(&[x, z]))));
+    assert!(w.held.is_empty(), "chunks still held: {:?}", w.held);
+}
+
+#[test]
+fn the_section_cap_is_a_billion_and_shapes_keep_the_one_go_limit() {
+    let mut e = Engine::new(Config::default());
+    let mut w = FakeWorld::new();
+    let a = actor(1);
+    run(&mut e, &mut w, &a, "//pos1 0,0,0");
+    run(&mut e, &mut w, &a, "//pos2 3000,200,3000");
+    // 1.8 billion blocks: over the cap.
+    assert!(fails(&mut e, &mut w, &a, "//set stone").contains("at most 1000000000"));
+    // Other commands still stop at the one-go limit.
+    run(&mut e, &mut w, &a, "//pos2 999,99,999");
+    assert!(fails(&mut e, &mut w, &a, "//hollow").contains("at most 10000000"));
+}
