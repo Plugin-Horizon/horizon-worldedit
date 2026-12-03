@@ -277,6 +277,14 @@ enum Dynamic {
 }
 
 impl Pattern {
+    /// The one block this pattern always gives, with nothing that depends on the place or carries block entity data.
+    pub fn as_single(&self) -> Option<StateId> {
+        match (self.entries.as_slice(), &self.dynamic) {
+            ([(_, s)], None) if self.nbts.iter().all(Option::is_none) => Some(*s),
+            _ => None,
+        }
+    }
+
     pub fn single(state: StateId, text: &str) -> Self {
         Self { text: text.to_owned(), entries: vec![(1, state)], total: 1, dynamic: None, nbts: Vec::new() }
     }
@@ -887,6 +895,18 @@ impl Mask {
     }
 
     /// `#existing`, the mask `//replace` uses when it is given only a pattern.
+    /// The block name when this mask is nothing but one plain block (`stone`, no properties, not turned round): what the
+    /// game can filter for natively.
+    pub fn plain_block(&self) -> Option<&str> {
+        match self.components.as_slice() {
+            [Component { entries, inverted: false }] => match entries.as_slice() {
+                [MaskEntry::Block(b)] if b.properties.is_empty() => Some(&b.name),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     pub fn existing() -> Self {
         Self { text: "#existing".into(), components: vec![Component { entries: vec![MaskEntry::Existing], inverted: false }], seen: RefCell::new(HashMap::new()), positional: false }
     }
