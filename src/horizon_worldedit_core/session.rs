@@ -307,6 +307,15 @@ impl Sessions {
     pub fn get(&mut self, player: u128) -> &mut Session {
         self.map.entry(player).or_default()
     }
+    /// A player's session if they have one; unlike `get` it makes none, so a read for a player who never used
+    /// WorldEdit (every bot swing) allocates nothing and grows nothing.
+    pub fn peek(&self, player: u128) -> Option<&Session> {
+        self.map.get(&player)
+    }
+    /// The players whose session holds a selection corner: the only ones whose outline can be shown.
+    pub fn with_selection(&self) -> Vec<u128> {
+        self.map.iter().filter(|(_, s)| s.pos1.is_some() || s.pos2.is_some()).map(|(&id, _)| id).collect()
+    }
     pub fn clear(&mut self) {
         self.map.clear();
     }

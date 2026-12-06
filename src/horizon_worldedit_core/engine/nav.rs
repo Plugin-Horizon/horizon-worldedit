@@ -305,9 +305,9 @@ const NAV_MARK: Pos = [i32::MIN, 0, 0];
 impl Engine {
     /// Whether a player with `held` in hand holds the navigation wand: the configured item, or an item bound with
     /// `/tool navwand`. Cheap, for the arm swing hook that hears every swing.
-    pub fn holds_nav(&mut self, player: u128, held: Option<&str>) -> bool {
+    pub fn holds_nav(&self, player: u128, held: Option<&str>) -> bool {
         let item = held.unwrap_or_default();
-        matches!(self.sessions.get(player).tools.get(item), Some(Tool::NavWand)) || held == Some(self.config.nav_wand_item.as_str())
+        matches!(self.sessions.peek(player).and_then(|s| s.tools.get(item)), Some(Tool::NavWand)) || held == Some(self.config.nav_wand_item.as_str())
     }
 
     fn holds_nav_wand(&mut self, actor: &Actor) -> bool {

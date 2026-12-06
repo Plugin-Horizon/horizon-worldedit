@@ -528,8 +528,15 @@ impl Engine {
     }
 
     /// Whether the item in the hand is a far wand or a long-range build tool; cheap, for the arm swing hook.
-    pub fn holds_trace_tool(&mut self, player: u128, held: Option<&str>) -> bool {
-        held.is_some_and(|item| self.sessions.get(player).tools.get(item).is_some_and(is_trace_tool))
+    pub fn holds_trace_tool(&self, player: u128, held: Option<&str>) -> bool {
+        held.is_some_and(|item| self.sessions.peek(player).and_then(|s| s.tools.get(item)).is_some_and(is_trace_tool))
+    }
+
+    /// Whether a right click in the air with `held` can be answered by this engine at all: a far wand or long-range
+    /// build tool, a brush, or the navigation wand (the three `right_click_item` tries). Cheap and makes no session,
+    /// so the hook skips building an actor for every other click.
+    pub fn air_click_wanted(&self, player: u128, held: &str) -> bool {
+        self.holds_trace_tool(player, Some(held)) || self.holds_nav(player, Some(held)) || self.sessions.peek(player).is_some_and(|s| s.brushes.contains_key(held))
     }
 
     fn trace_air(&mut self, world: &mut dyn World, actor: &Actor, left: bool, now_ms: i64) -> Option<Reply> {
