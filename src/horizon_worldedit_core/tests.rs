@@ -1929,6 +1929,25 @@ fn a_big_edit_loads_the_chunks_it_needs() {
     assert!(w.held.is_empty(), "chunks still held: {:?}", w.held);
 }
 
+// Leo 2026-12-06: a //set or //replace reaching past the player's view distance left the unloaded part as it was.
+#[test]
+fn a_small_edit_into_unloaded_chunks_loads_them_instead_of_skipping() {
+    let mut e = Engine::new(Config::default());
+    let mut w = FakeWorld::new();
+    let a = actor(1);
+    run(&mut e, &mut w, &a, "//pos1 0,0,0");
+    run(&mut e, &mut w, &a, "//pos2 47,1,15");
+    // Well under the one-go limit, but chunk (2, 0) is out of view.
+    w.unloaded.push((2, 0));
+    run(&mut e, &mut w, &a, "//set stone");
+    finish_big(&mut e, &mut w);
+    assert_eq!(w.count("stone"), 48 * 2 * 16);
+    run(&mut e, &mut w, &a, "//replace stone dirt");
+    finish_big(&mut e, &mut w);
+    assert_eq!(w.count("dirt"), 48 * 2 * 16);
+    assert!(w.held.is_empty(), "chunks still held: {:?}", w.held);
+}
+
 #[test]
 fn the_section_cap_is_a_billion_and_shapes_keep_the_one_go_limit() {
     let mut e = Engine::new(Config::default());

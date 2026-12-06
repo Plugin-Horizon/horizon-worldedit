@@ -2273,10 +2273,26 @@ impl Engine {
         }
     }
 
+    /// A plain cuboid edit that reaches into a chunk that is not loaded (farther than the player's view) goes the
+    /// big edit's way, which holds and waits for its chunks; the direct way would skip those blocks silently.
+    fn loads_first(&mut self, world: &dyn World, actor: &Actor, c: &Cuboid) -> bool {
+        if self.shape_of(actor).is_some() || actor.inventory.is_some() {
+            return false;
+        }
+        let y = c.min[1].clamp(world.min_y(), world.max_y());
+        (c.min[0] >> 4..=c.max[0] >> 4).any(|cx| {
+            (c.min[2] >> 4..=c.max[2] >> 4).any(|cz| {
+                let x = (cx << 4).clamp(c.min[0], c.max[0]);
+                let z = (cz << 4).clamp(c.min[2], c.max[2]);
+                world.get([x, y, z]).is_none()
+            })
+        })
+    }
+
     fn fill(&mut self, world: &mut dyn World, actor: &Actor, name: &str, args: &Args) -> R {
         let c = self.region_up_to(world, actor, if name == "center" { self.one_go } else { BIG_LIMIT })?;
         let pattern = self.need_pattern(world, actor, args, 0, name)?;
-        if c.volume() > self.one_go {
+        if c.volume() > self.one_go || self.loads_first(world, actor, &c) {
             self.big_needs_plain_cuboid(actor, &c)?;
             let kind = match name {
                 "walls" => BigKind::Walls,
@@ -2316,7 +2332,7 @@ impl Engine {
             _ => return Err(usage("replace")),
         };
         let pattern = self.pattern(world, actor, Some(to))?;
-        if c.volume() > self.one_go {
+        if c.volume() > self.one_go || self.loads_first(world, actor, &c) {
             self.big_needs_plain_cuboid(actor, &c)?;
             return self.start_big(world, actor, BigKind::Replace(mask), c, pattern);
         }
