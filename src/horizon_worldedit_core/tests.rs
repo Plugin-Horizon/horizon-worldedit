@@ -1942,3 +1942,62 @@ fn the_section_cap_is_a_billion_and_shapes_keep_the_one_go_limit() {
     run(&mut e, &mut w, &a, "//pos2 999,99,999");
     assert!(fails(&mut e, &mut w, &a, "//hollow").contains("at most 10000000"));
 }
+
+// The hooks that hear every swing and click of every player (thousands of bots at a clash) ask the engine first and
+// build an actor only for the few that hold something of WorldEdit's.
+#[test]
+fn swing_checks_make_no_session_and_find_the_tools() {
+    let mut e = Engine::default();
+    let mut w = FakeWorld::new();
+    // A player who never used WorldEdit: nothing held counts, and asking creates nothing.
+    for uuid in 1000..1100u128 {
+        assert!(!e.holds_nav(uuid, Some("minecraft:stone")));
+        assert!(!e.holds_nav(uuid, None));
+        assert!(!e.holds_trace_tool(uuid, Some("minecraft:stone")));
+        assert!(!e.holds_trace_tool(uuid, None));
+        assert!(!e.air_click_wanted(uuid, "minecraft:stone"));
+    }
+    assert_eq!(e.session_count(), 0);
+    // The configured navigation wand counts without any session, and still makes none.
+    assert!(e.holds_nav(1000, Some("minecraft:compass")));
+    assert!(e.air_click_wanted(1000, "minecraft:compass"));
+    assert_eq!(e.session_count(), 0);
+    // Tools and brushes bound with the commands are found for their owner only.
+    let mut a = actor(7);
+    a.held = Some("minecraft:stick".into());
+    run(&mut e, &mut w, &a, "/tool navwand");
+    a.held = Some("minecraft:blaze_rod".into());
+    run(&mut e, &mut w, &a, "/tool farwand");
+    a.held = Some("minecraft:feather".into());
+    run(&mut e, &mut w, &a, "/brush sphere stone 3");
+    assert_eq!(e.session_count(), 1);
+    assert!(e.holds_nav(7, Some("minecraft:stick")));
+    assert!(e.holds_trace_tool(7, Some("minecraft:blaze_rod")));
+    assert!(!e.holds_nav(7, Some("minecraft:blaze_rod")));
+    assert!(!e.holds_trace_tool(7, Some("minecraft:stick")));
+    assert!(e.air_click_wanted(7, "minecraft:stick"));
+    assert!(e.air_click_wanted(7, "minecraft:blaze_rod"));
+    assert!(e.air_click_wanted(7, "minecraft:feather"));
+    assert!(!e.air_click_wanted(7, "minecraft:stone"));
+    assert!(!e.holds_nav(8, Some("minecraft:stick")));
+    assert!(!e.holds_trace_tool(8, Some("minecraft:blaze_rod")));
+    assert!(!e.air_click_wanted(8, "minecraft:feather"));
+    assert_eq!(e.session_count(), 1);
+}
+
+#[test]
+fn outline_candidates_are_only_players_with_a_selection() {
+    let mut e = Engine::default();
+    let w = FakeWorld::new();
+    assert!(e.outline_candidates().is_empty());
+    let mut a = actor(5);
+    a.held = Some("minecraft:wooden_axe".into());
+    assert!(e.wand_click(&w, &a, true, [0, 64, 0], 0).is_some());
+    // A session without a corner (a bound tool only) is no candidate.
+    let mut b = actor(6);
+    b.held = Some("minecraft:stick".into());
+    let mut w2 = FakeWorld::new();
+    run(&mut e, &mut w2, &b, "/tool navwand");
+    assert_eq!(e.session_count(), 2);
+    assert_eq!(e.outline_candidates(), vec![5]);
+}

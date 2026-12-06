@@ -172,6 +172,12 @@ pub fn structure_outline(c: &Cuboid, position: [f64; 3], yaw: f32, pitch: f32, m
 }
 
 impl Engine {
+    /// The players whose structure-block outline can need work: those with a selection corner. A player without one has
+    /// no outline to show; the caller adds the players whose outline is on show, to take it away again.
+    pub fn outline_candidates(&self) -> Vec<u128> {
+        self.sessions.with_selection()
+    }
+
     /// The structure block to show `player` (who has no CUI mod), if their selection is a cuboid it can draw: the level
     /// the selection is in, and the block. None for any other selection, a player with the CUI mod or with the server
     /// outline off (`useServerCUI`, `server-side-cui`), and a selection that is not in `dimension`.

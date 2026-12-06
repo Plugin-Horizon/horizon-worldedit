@@ -3342,6 +3342,11 @@ impl Engine {
         std::mem::take(&mut self.outline_due)
     }
 
+    /// How many players have a session (for the tests).
+    pub fn session_count(&self) -> usize {
+        self.sessions.len()
+    }
+
     /// The box to outline for `player` (`server_side_cui`): their selection, or the one corner set,
     /// and its level.
     pub fn outline_of(&mut self, player: u128) -> Option<(String, Cuboid)> {

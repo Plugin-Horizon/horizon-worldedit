@@ -214,8 +214,14 @@ thread_local! {
 /// Cuboid selections up to 48 blocks a side. Sent when the selection or the block's place changes; the block it replaced
 /// is shown as it really is again when the block moves or the outline goes.
 fn send_server_outlines(host: &mut dyn ServerHost, tick_dimension: &str) {
-    for player in host.players().server_players() {
-        let uuid = player.uuid();
+    // Only players with a selection corner, or with an outline still on show, can need anything: not every player on
+    // the server, every tick of every level.
+    let mut uuids = we::with(|e| e.outline_candidates());
+    OUTLINES.with(|o| uuids.extend(o.borrow().keys().copied()));
+    uuids.sort_unstable();
+    uuids.dedup();
+    for uuid in uuids {
+        let Some(player) = host.player(uuid) else { continue };
         let entity = player.entity();
         let Some(level) = entity.level(&*host) else { continue };
         if level.dimension_id() != tick_dimension {
@@ -275,7 +281,7 @@ fn send_server_outlines(host: &mut dyn ServerHost, tick_dimension: &str) {
             OUTLINES.with(|o| o.borrow_mut().insert(uuid, key));
         }
     }
-    OUTLINES.with(|o| o.borrow_mut().retain(|uuid, _| player_by_uuid(&*host, *uuid).is_some()));
+    OUTLINES.with(|o| o.borrow_mut().retain(|uuid, _| host.player(*uuid).is_some()));
 }
 
 fn structure_block_state(host: &dyn ServerHost) -> Option<HostState> {
@@ -1374,8 +1380,10 @@ impl Hooks for Mod {
         if event.hand != "mainhand" {
             return;
         }
-        let Some(player) = player_by_uuid(&*host, event.player) else { return };
-        // Every swing comes here: only the navigation wand's holder is worth building an actor for.
+        // Every swing of every player comes here (thousands of bot swings at a clash): look the player up by uuid, not
+        // in the list of all players, and read only that player's held item.
+        let Some(player) = host.player(event.player) else { return };
+        // Only the navigation wand's holder is worth building an actor for.
         let held = held_item(&*host, player);
         if !we::with(|e| e.holds_nav(event.player, held.as_deref()) || e.holds_trace_tool(event.player, held.as_deref())) {
             return;
@@ -1434,8 +1442,13 @@ impl Hooks for Mod {
     fn right_click_item(&self, host: HostSide, event: &mut RightClickItemEvent<'_>) -> Flow {
         let HostSide::Server(host) = host else { return Flow::Continue };
         let Some(player) = acting(&*host) else { return Flow::Continue };
+        // Most clicks hold nothing of WorldEdit's: skip the actor (it gathers every permission) for those.
+        let held = event.click.stack.item().id(&*host);
+        if !we::with(|e| e.air_click_wanted(player.uuid(), &held)) {
+            return Flow::Continue;
+        }
         let mut actor = actor_of(&mut *host, player);
-        actor.held = Some(event.click.stack.item().id(&*host));
+        actor.held = Some(held);
         let reply = {
             let Some(mut world) = GameWorld::new(&mut *host, &actor.dimension) else { return Flow::Continue };
             we::with(|e| match e.far_wand_air(&mut world, &actor, now_ms()) {
