@@ -130,6 +130,10 @@ creative_only = false
 # for selections up to 48 blocks along each side, as a structure block can show.
 server_side_cui = true
 
+# Round 11: the item in the player's hand is read from the hand (one slot). false = the old read of the whole inventory,
+# whose list holds only the non-empty stacks, so it names the wrong item when a slot before the selected one is empty.
+lean_held_item = true
+
 # Edits older than this many minutes are forgotten by //undo and //redo (0 or less keeps them).
 history_expiration_minutes = 10
 
@@ -202,6 +206,10 @@ pub struct Config {
     pub disallowed_blocks: Vec<String>,
     pub creative_only: bool,
     pub server_side_cui: bool,
+    /// `lean_held_item` (this port's own key, `config/worldedit.toml` only): the item in a player's hand is read from the
+    /// hand, one slot. false: the player's whole inventory is converted and the list of its non-empty stacks is indexed
+    /// by the selected slot (round 10 and before).
+    pub lean_held_item: bool,
     /// Minimum operator level per `worldedit.*` node.
     pub node_levels: BTreeMap<String, u8>,
     /// `history.expiration`: minutes after which an edit is forgotten by `//undo` and `//redo`; 0 or less keeps them.
@@ -343,6 +351,7 @@ impl Default for Config {
             ],
             creative_only: false,
             server_side_cui: true,
+            lean_held_item: true,
             node_levels: BTreeMap::new(),
             history_expiration_minutes: 10,
             nav_wand_item: "minecraft:compass".into(),
@@ -616,6 +625,15 @@ mod tests {
         // Keys the port does not implement (polygon limit, butcher radius, ...) are not asked for.
         let want: BTreeSet<String> = ORIGINAL_KEYS.iter().map(|k| k.to_string()).collect();
         assert_eq!(read, want);
+    }
+
+    #[test]
+    fn lean_held_item_is_on_unless_the_toml_turns_it_off() {
+        assert!(Config::default().lean_held_item);
+        assert!(Config::parse("").0.lean_held_item);
+        assert!(Config::parse(DEFAULT).0.lean_held_item);
+        assert!(!Config::parse("lean_held_item = false\n").0.lean_held_item);
+        assert!(Config::from_original_yaml("").unwrap().0.lean_held_item);
     }
 
     #[test]
