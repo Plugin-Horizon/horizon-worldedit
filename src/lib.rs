@@ -1001,10 +1001,23 @@ fn acting(host: &dyn ServerHost) -> Option<PlayerRef> {
 }
 
 /// The item id in the player's selected hotbar slot, `None` for an empty hand.
+/// Round 11: read from the hand, one slot (`lean_held_item`, on unless `config/worldedit.toml` turns it off). The
+/// whole-inventory read it replaces converted every stack (components included) of the player for each swing and click,
+/// and indexed `Inventory.items`, the list of the NON-EMPTY stacks, by the selected slot: with an empty slot before the
+/// selected one it named a later stack's item.
 fn held_item(host: &dyn ServerHost, player: PlayerRef) -> Option<String> {
+    if we::with(|e| e.config.lean_held_item) {
+        let stack = host.living(player.entity())?.hand_item(host, Hand::Main)?;
+        return item_id_not_air(stack.item().id(host).to_string());
+    }
     let slot = player.selected_slot(host)?;
     let inventory = player.inventory(host)?;
     let id = inventory.get(slot)?.item().id(host).to_string();
+    item_id_not_air(id)
+}
+
+/// `None` for the id of air (an empty hand).
+fn item_id_not_air(id: String) -> Option<String> {
     (id != "minecraft:air").then_some(id)
 }
 
@@ -1502,5 +1515,24 @@ impl Hooks for Mod {
     fn server_stopped(&self, _: &mut dyn ServerHost, _: &mut ServerStoppedEvent) {
         // Selections, clipboards, history and queued writes go with the world.
         we::with(|e| e.closed());
+    }
+}
+
+#[cfg(test)]
+mod held_item_tests {
+    use super::*;
+
+    #[test]
+    fn air_is_an_empty_hand_and_any_other_id_is_kept() {
+        assert_eq!(item_id_not_air("minecraft:air".to_owned()), None);
+        assert_eq!(item_id_not_air("minecraft:compass".to_owned()), Some("minecraft:compass".to_owned()));
+        assert_eq!(item_id_not_air(String::new()), Some(String::new()));
+    }
+
+    /// The engine's lock is not reentrant: `held_item` takes it for the switch, so it must not run inside `we::with`.
+    /// Here only the switch's default is checked (the host reads need a running game).
+    #[test]
+    fn the_switch_is_on_by_default() {
+        assert!(we::with(|e| e.config.lean_held_item));
     }
 }
