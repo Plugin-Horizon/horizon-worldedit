@@ -78,6 +78,10 @@ pub const NODES: &[&str] = &[
     "worldedit.butcher.armorstands",
     "worldedit.butcher.water",
     "worldedit.remove",
+    "worldedit.removeabove",
+    "worldedit.removebelow",
+    "worldedit.removenear",
+    "worldedit.replacenear",
     "worldedit.generation.shape",
     "worldedit.region.deform",
     "worldedit.clipboard.clear",
@@ -3725,6 +3729,34 @@ mod node_tests {
         assert!(NODES.contains(&"worldedit.navigation.jumpto.tool"));
         assert!(NODES.contains(&"worldedit.selection.sel"));
         assert!(NODES.contains(&"worldedit.wand"));
+    }
+
+    /// Every node `permission_node` can return for a registered command must be declared in `NODES`, otherwise the
+    /// permission system is never asked about it and only operators can run the command.
+    #[test]
+    fn every_command_node_is_declared() {
+        let actor = Actor::default();
+        let no_args = Args { words: Vec::new(), flags: Vec::new(), values: Vec::new() };
+        // Registered names that `command` rewrites to another command before the node is looked up.
+        const ALIASES: &[&str] = &[
+            "rotate", "middle", "mirror", "deselect", "ex", "ext", "calculate", "eval", "evaluate", "solve", "search", "l", "asc", "desc", "j", "gen",
+            "g", "genbiome", "gb", "biomels", "snap", "pickaxe", "sp", "rem", "rement", "!", "selwand", "navwand", "info", "cycler", "repl",
+            "floodfill", "flood", "farwand", "tree", "deltree", "lrbuild", "load",
+        ];
+        let mut missing = BTreeSet::new();
+        for (name, _) in COMMANDS {
+            if ALIASES.contains(name) {
+                continue;
+            }
+            if let Some(node) = permission_node(name, &no_args, &actor) {
+                for n in node.split('|').filter(|n| !n.is_empty()) {
+                    if !NODES.contains(&n) {
+                        missing.insert(format!("{name} -> {n}"));
+                    }
+                }
+            }
+        }
+        assert!(missing.is_empty(), "nodes that are returned but not declared in NODES: {missing:?}");
     }
 }
 
