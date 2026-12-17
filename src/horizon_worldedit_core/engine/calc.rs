@@ -1,6 +1,6 @@
 //! `//calc <expression>`: WorldEdit's expression language (`expr.rs`) without variables.
 
-use super::expr::Expr;
+use super::expr::{Expr, Vars};
 use super::*;
 
 impl Engine {
@@ -11,7 +11,7 @@ impl Engine {
         let text = args.words.join(" ");
         let expr = Expr::parse(&text).map_err(|e| format!("'{text}' could not be parsed as a valid expression: '{e}'"))?;
         let timeout = self.timeout_of(actor);
-        let value = expr.run_in(&mut HashMap::new(), &super::expr::NoEnvPublic, Some(timeout))?;
+        let value = expr.run_in(&mut Vars::default(), &super::expr::NoEnvPublic, Some(timeout))?;
         // WorldEdit prints the words as a Java list: `[2, +, 2] = 4`.
         Ok(vec![format!("[{}] = {}", args.words.join(", "), format_number(value))])
     }
@@ -44,7 +44,7 @@ mod tests {
     use super::*;
 
     fn evaluate(text: &str) -> Result<f64, String> {
-        Expr::parse(text)?.run(&mut HashMap::new())
+        Expr::parse(text)?.run(&mut Vars::default())
     }
 
     #[test]

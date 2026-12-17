@@ -19,9 +19,27 @@ pub type Run = (i32, i32, i32, u32);
 const READ_AHEAD: usize = 4;
 /// About how many blocks one write back covers.
 const UNDO_BATCH_BLOCKS: u64 = 400_000;
-const TICK_BUDGET: Duration = Duration::from_millis(40);
 const WAIT_LIMIT: Duration = Duration::from_secs(120);
 const REPORT_EVERY: Duration = Duration::from_secs(3);
+
+/// What a block is guessed to cost before a big edit or undo has measured it (ns): about what a block by block write costs
+/// in game, so the first batch does not overrun the tick.
+pub(super) const FIRST_NS_PER_BLOCK: f64 = 200.0;
+
+/// How many blocks the next batch may cover: what fits in `left` at the measured speed, at least one, at most `max`.
+pub(super) fn batch_budget(left: Duration, ns_per_block: f64, max: u64) -> u64 {
+    let fit = left.as_nanos() as f64 / ns_per_block.max(1.0);
+    (fit as u64).clamp(1, max)
+}
+
+/// The speed estimate after a batch of `blocks` took `took`: the mean of the last estimate and this batch's speed.
+pub(super) fn learn_ns_per_block(last: f64, took: Duration, blocks: u64) -> f64 {
+    if blocks == 0 {
+        return last;
+    }
+    let now = took.as_nanos() as f64 / blocks as f64;
+    ((last + now) / 2.0).max(1.0)
+}
 
 /// A finished (or stopped) big edit the player can undo.
 #[derive(Debug, Clone)]
@@ -57,7 +75,14 @@ impl Recorder {
     /// Adds runs and the states they held before.
     pub fn add(&mut self, runs: &[Run], old: &[StateId]) {
         debug_assert_eq!(runs.iter().map(|r| r.3 as usize).sum::<usize>(), old.len());
-        self.runs.extend_from_slice(runs);
+        // A run that goes on where the last one ended (the next block up the same column) lengthens it: an edit written
+        // block by block records one run per column piece, not one per block.
+        for &r in runs {
+            match self.runs.last_mut() {
+                Some(last) if last.0 == r.0 && last.1 == r.1 && i64::from(last.2) + i64::from(last.3) == i64::from(r.2) && last.3.checked_add(r.3).is_some() => last.3 += r.3,
+                _ => self.runs.push(r),
+            }
+        }
         for &s in old {
             match self.old.last_mut() {
                 Some((last, n)) if *last == s && *n < u32::MAX => *n += 1,
@@ -290,6 +315,8 @@ pub(super) struct BigUndo {
     started: Instant,
     last_report: Instant,
     logged_decile: u64,
+    /// How long one block took to write back lately (ns): a batch is sized to what is left of the tick's budget.
+    ns_per_block: f64,
 }
 
 impl BigUndo {
@@ -310,6 +337,7 @@ impl BigUndo {
             started: Instant::now(),
             last_report: Instant::now(),
             logged_decile: 0,
+            ns_per_block: FIRST_NS_PER_BLOCK,
         })
     }
 
@@ -352,16 +380,19 @@ impl BigUndo {
                     return false;
                 }
             }
-            if Instant::now() >= deadline {
+            let now = Instant::now();
+            if now >= deadline {
                 return false;
             }
+            let budget = batch_budget(deadline - now, self.ns_per_block, UNDO_BATCH_BLOCKS);
             let mut end = front.cursor;
             let mut blocks = 0u64;
-            while end < front.segments.len() && blocks < UNDO_BATCH_BLOCKS {
+            while end < front.segments.len() && blocks < budget {
                 blocks += u64::from(front.segments[end].3);
                 end += 1;
             }
             self.restored += write_back(world, &front.segments[front.cursor..end]);
+            self.ns_per_block = learn_ns_per_block(self.ns_per_block, now.elapsed(), blocks);
             front.cursor = end;
             if front.cursor >= front.segments.len() {
                 let done = self.queue.pop_front().expect("front");

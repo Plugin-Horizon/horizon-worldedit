@@ -4,7 +4,7 @@
 use crate::horizon_worldedit_core::brushes;
 use crate::horizon_worldedit_core::clipboard::Clipboard;
 use crate::horizon_worldedit_core::config::Config;
-use crate::horizon_worldedit_core::edit::{plan_with, Change, Extras, Queue};
+use crate::horizon_worldedit_core::edit::{plan_known, BoxStates, Change, Extras, Queue};
 use crate::horizon_worldedit_core::nbt::Tag;
 use crate::horizon_worldedit_core::ops;
 use crate::horizon_worldedit_core::pattern::{next_salt, Mask, Pattern};
@@ -1770,7 +1770,7 @@ impl Engine {
             return String::new();
         }
         world.write(&writes[..budget]);
-        let now: HashMap<Pos, Tag> = writes[..budget].iter().filter_map(|&(p, _)| entities.remove(&p).map(|t| (p, t))).collect();
+        let now: HashMap<Pos, Tag> = if entities.is_empty() { HashMap::new() } else { writes[..budget].iter().filter_map(|&(p, _)| entities.remove(&p).map(|t| (p, t))).collect() };
         load_entities(world, now);
         let rest = writes[budget..].to_vec();
         let ticks = rest.len().div_ceil(budget);
@@ -1785,7 +1785,12 @@ impl Engine {
     }
 
     /// [`Engine::commit`] for blocks that bring block entity data (`entities`, by world position).
-    fn commit_with(&mut self, world: &mut dyn World, actor: &Actor, mut ops: Vec<(Pos, StateId)>, mut entities: HashMap<Pos, Tag>) -> Result<(usize, String), String> {
+    fn commit_with(&mut self, world: &mut dyn World, actor: &Actor, ops: Vec<(Pos, StateId)>, entities: HashMap<Pos, Tag>) -> Result<(usize, String), String> {
+        self.commit_known(world, actor, ops, entities, None)
+    }
+
+    /// [`Engine::commit_with`] for an edit that read the blocks of a box already (`known`): they are not read again.
+    fn commit_known(&mut self, world: &mut dyn World, actor: &Actor, mut ops: Vec<(Pos, StateId)>, mut entities: HashMap<Pos, Tag>, known: Option<&BoxStates>) -> Result<(usize, String), String> {
         // The block entity data the patterns attached (`chest{...}`, a sign's text) goes with the blocks that are written.
         let attached = crate::horizon_worldedit_core::pattern::take_pending_nbt();
         if !attached.is_empty() {
@@ -1800,11 +1805,11 @@ impl Engine {
         if let Some(text) = self.sessions.get(actor.uuid).global_mask.clone() {
             let mask = Mask::parse(world, &text, None)?;
             let w: &dyn World = &*world;
-            ops.retain(|&(p, _)| w.get(p).is_some_and(|s| mask.hits_at(w, p, s)));
+            ops.retain(|&(p, _)| known.map_or_else(|| w.get(p), |k| k.read_or(w, p)).is_some_and(|s| mask.hits_at(w, p, s)));
         }
         // `use-inventory`: the blocks come out of the player's inventory.
         self.bag_filter(&*world, actor, &mut ops);
-        let mut change = plan_with(world, &actor.dimension, ops, entities);
+        let mut change = plan_known(world, &actor.dimension, ops, entities, known);
         change.at_ms = self.now_ms;
         if !self.allows(actor, change.len() as u64) {
             return Err(format!("Max blocks changed in an operation reached ({}).", self.max_blocks(actor)));
@@ -2342,8 +2347,19 @@ impl Engine {
         }
         let salt = self.salt(actor);
         let shape = self.shape_of(actor);
-        let ops: Vec<(Pos, StateId)> = Self::shape_positions(&shape, &c).into_iter().filter(|&p| world.get(p).is_some_and(|s| mask.hits_at(world, p, s))).map(|p| (p, pattern.pick_with(&*world, salt, p))).collect();
-        let (n, note) = self.commit(world, actor, ops)?;
+        // The region is read once (in bulk where the game can): the mask looks at it, and the plan takes the old blocks from it.
+        let known = BoxStates::read(&*world, &c);
+        let w: &dyn World = &*world;
+        let old_at = |p: Pos| match &known {
+            Some(k) => k.read_or(w, p),
+            None => w.get(p),
+        };
+        let positions: Box<dyn Iterator<Item = Pos>> = match &shape {
+            Some(_) => Box::new(Self::shape_positions(&shape, &c).into_iter()),
+            None => Box::new(c.positions()),
+        };
+        let ops: Vec<(Pos, StateId)> = positions.filter(|&p| old_at(p).is_some_and(|s| mask.hits_at(w, p, s))).map(|p| (p, pattern.pick_with(w, salt, p))).collect();
+        let (n, note) = self.commit_known(world, actor, ops, HashMap::new(), known.as_ref())?;
         Ok(vec![format!("{n} blocks have been replaced.{note}")])
     }
 

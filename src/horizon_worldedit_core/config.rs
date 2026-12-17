@@ -28,6 +28,11 @@ butcher_max_radius = -1
 # ticking; the player is told when it is done.
 blocks_per_tick = 200000
 
+# How many milliseconds of each server tick an edit bigger than one go (over ten million blocks, or reaching into
+# chunks that are not loaded) and its //undo may use; the rest of the edit waits for the next ticks. Lower it on a
+# busy server (the edit takes longer, the server ticks on), raise it to finish big edits sooner.
+big_edit_tick_ms = 40
+
 # How many edits //undo remembers per player (history.size).
 history_size = 15
 
@@ -193,6 +198,8 @@ pub struct Config {
     pub butcher_default_radius: i32,
     pub butcher_max_radius: i32,
     pub blocks_per_tick: usize,
+    /// `big_edit_tick_ms` (this port's own key): the share of a tick, in ms, a sectioned edit or its undo works for.
+    pub big_edit_tick_ms: u64,
     pub history_size: usize,
     pub wand_item: String,
     pub max_brush_radius: f64,
@@ -277,6 +284,7 @@ impl Default for Config {
             butcher_default_radius: -1,
             butcher_max_radius: -1,
             blocks_per_tick: 200_000,
+            big_edit_tick_ms: 40,
             history_size: 15,
             wand_item: "minecraft:wooden_axe".into(),
             max_brush_radius: 5.0,
@@ -400,6 +408,7 @@ impl Config {
     /// The same clamps and spellings whatever file the settings came from.
     fn normalised(mut self) -> Self {
         self.blocks_per_tick = self.blocks_per_tick.max(1000);
+        self.big_edit_tick_ms = self.big_edit_tick_ms.clamp(1, 1000);
         self.history_size = self.history_size.clamp(1, 1000);
         self.permission_level = self.permission_level.min(4);
         // `wand_item = "wooden_axe"` is the same item (the game names items with their namespace).
@@ -625,6 +634,15 @@ mod tests {
         // Keys the port does not implement (polygon limit, butcher radius, ...) are not asked for.
         let want: BTreeSet<String> = ORIGINAL_KEYS.iter().map(|k| k.to_string()).collect();
         assert_eq!(read, want);
+    }
+
+    #[test]
+    fn big_edit_tick_ms_defaults_to_40_and_is_kept_in_range() {
+        assert_eq!(Config::default().big_edit_tick_ms, 40);
+        assert_eq!(Config::parse(DEFAULT).0.big_edit_tick_ms, 40);
+        assert_eq!(Config::parse("big_edit_tick_ms = 15\n").0.big_edit_tick_ms, 15);
+        assert_eq!(Config::parse("big_edit_tick_ms = 0\n").0.big_edit_tick_ms, 1);
+        assert_eq!(Config::from_original_yaml("").unwrap().0.big_edit_tick_ms, 40);
     }
 
     #[test]

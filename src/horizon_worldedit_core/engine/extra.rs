@@ -50,12 +50,26 @@ fn compile(text: &str, known: &[&str]) -> Result<Expr, String> {
     Expr::parse_with(text, known)
 }
 
-/// The variables an expression takes from the caller: set (and kept between blocks, as WorldEdit's slot table keeps them).
-fn set_vars(vars: &mut HashMap<String, f64>, coords: &Coords, p: Pos) {
+/// The slots of `x`, `y` and `z` in the expression's variable list (`None` for one it does not use).
+fn xyz_slots(expr: &Expr) -> [Option<usize>; 3] {
+    [expr.slot("x"), expr.slot("y"), expr.slot("z")]
+}
+
+/// The variables an expression takes from the caller: set (the other variables are kept between blocks, as WorldEdit's
+/// slot table keeps them). The coordinates set, for a caller that reads them back.
+fn set_vars(slots: &mut [Option<f64>], xyz: &[Option<usize>; 3], coords: &Coords, p: Pos) -> [f64; 3] {
     let v = coords.input(p.map(f64::from));
-    vars.insert("x".to_owned(), v[0]);
-    vars.insert("y".to_owned(), v[1]);
-    vars.insert("z".to_owned(), v[2]);
+    for a in 0..3 {
+        if let Some(i) = xyz[a] {
+            slots[i] = Some(v[a]);
+        }
+    }
+    v
+}
+
+/// The coordinates after a run: what the expression left in `x`, `y` and `z` (what was set, for one it does not use).
+fn xyz_after(slots: &[Option<f64>], xyz: &[Option<usize>; 3], set: [f64; 3]) -> [f64; 3] {
+    [0, 1, 2].map(|a| xyz[a].and_then(|i| slots[i]).unwrap_or(set[a]))
 }
 
 /// `WorldEditExpressionEnvironment`: what `query`, `queryAbs` and `queryRel` read.
@@ -100,7 +114,7 @@ fn arbitrary<T: Clone>(positions: &[Pos], hollow: bool, get: &mut dyn FnMut(Pos)
         }
         return Ok(out);
     }
-    fn cached<T: Clone>(cache: &mut HashMap<Pos, Option<T>>, get: &mut dyn FnMut(Pos) -> Result<Option<T>, String>, p: Pos) -> Result<Option<T>, String> {
+    fn cached<T: Clone>(cache: &mut crate::horizon_worldedit_core::fast::QuickMap<Pos, Option<T>>, get: &mut dyn FnMut(Pos) -> Result<Option<T>, String>, p: Pos) -> Result<Option<T>, String> {
         if let Some(v) = cache.get(&p) {
             return Ok(v.clone());
         }
@@ -108,7 +122,7 @@ fn arbitrary<T: Clone>(positions: &[Pos], hollow: bool, get: &mut dyn FnMut(Pos)
         cache.insert(p, v.clone());
         Ok(v)
     }
-    let mut cache: HashMap<Pos, Option<T>> = HashMap::new();
+    let mut cache = crate::horizon_worldedit_core::fast::pos_map(positions.len());
     for &p in positions {
         let Some(m) = cached(&mut cache, get, p)? else { continue };
         for d in [[1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1], [0, 1, 0], [0, -1, 0]] {
@@ -198,18 +212,23 @@ impl Engine {
         let (salt, timeout) = (self.salt(actor), self.timeout_of(actor));
         let legacy = wants_legacy(&text).then(|| Legacy::build(&*world));
         let env = WorldEnv { world: &*world, coords: &coords, legacy: legacy.as_ref(), current: Cell::new([0; 3]) };
-        let mut vars: HashMap<String, f64> = HashMap::new();
+        let mut slots = expr.new_slots();
+        let (xyz, type_slot, data_slot) = (xyz_slots(&expr), expr.slot("type"), expr.slot("data"));
         let mut timed_out = 0usize;
         let chosen = arbitrary(&positions, args.flag('h'), &mut |p| {
             env.current.set(p);
             let default = pattern.pick_with(&*world, salt, p);
             let (type_var, data_var) = legacy.as_ref().and_then(|l| l.legacy_of(default)).map_or((-1.0, -1.0), |(id, data)| (f64::from(id), f64::from(data)));
-            set_vars(&mut vars, &coords, p);
-            vars.insert("type".to_owned(), type_var);
-            vars.insert("data".to_owned(), data_var);
-            match expr.run_in(&mut vars, &env, Some(timeout)) {
+            set_vars(&mut slots, &xyz, &coords, p);
+            for (slot, value) in [(type_slot, type_var), (data_slot, data_var)] {
+                if let Some(i) = slot {
+                    slots[i] = Some(value);
+                }
+            }
+            match expr.run_slots(&mut slots, &env, Some(timeout)) {
                 Ok(v) if v > 0.0 => {
-                    let (new_type, new_data) = (vars["type"] as i32, vars["data"] as i32);
+                    let after = |slot: Option<usize>, set: f64| slot.and_then(|i| slots[i]).unwrap_or(set);
+                    let (new_type, new_data) = (after(type_slot, type_var) as i32, after(data_slot, data_var) as i32);
                     if f64::from(new_type) != type_var || f64::from(new_data) != data_var {
                         Ok(Some(legacy.as_ref().and_then(|l| l.state_of(new_type, new_data)).unwrap_or(default)))
                     } else {
@@ -246,13 +265,14 @@ impl Engine {
         let timeout = self.timeout_of(actor);
         let legacy = wants_legacy(&text).then(|| Legacy::build(&*world));
         let env = WorldEnv { world: &*world, coords: &coords, legacy: legacy.as_ref(), current: Cell::new([0; 3]) };
-        let mut vars: HashMap<String, f64> = HashMap::new();
+        let mut slots = expr.new_slots();
+        let xyz = xyz_slots(&expr);
         let mut timed_out = 0usize;
         let chosen = arbitrary(&positions, args.flag('h'), &mut |p| {
             env.current.set(p);
-            set_vars(&mut vars, &coords, p);
+            set_vars(&mut slots, &xyz, &coords, p);
             // A failing expression leaves the block out, as WorldEdit logs and goes on.
-            match expr.run_in(&mut vars, &env, Some(timeout)) {
+            match expr.run_slots(&mut slots, &env, Some(timeout)) {
                 Ok(v) if v > 0.0 => Ok(Some(())),
                 Err(e) if e.contains("exceeded time limit") => {
                     timed_out += 1;
@@ -303,13 +323,14 @@ impl Engine {
         let air = world.resolve(&crate::horizon_worldedit_core::block::BlockState::air()).unwrap_or(0);
         let legacy = wants_legacy(&text).then(|| Legacy::build(&*world));
         let env = WorldEnv { world: &*world, coords: &coords, legacy: legacy.as_ref(), current: Cell::new([0; 3]) };
-        let mut vars: HashMap<String, f64> = HashMap::new();
+        let mut slots = expr.new_slots();
+        let xyz = xyz_slots(&expr);
         let mut ops: Vec<(Pos, StateId)> = Vec::new();
         for p in positions {
             env.current.set(p);
-            set_vars(&mut vars, &coords, p);
-            expr.run_in(&mut vars, &env, Some(timeout))?;
-            let out = [vars["x"], vars["y"], vars["z"]];
+            let set = set_vars(&mut slots, &xyz, &coords, p);
+            expr.run_slots(&mut slots, &env, Some(timeout))?;
+            let out = xyz_after(&slots, &xyz, set);
             match &source {
                 Some((blocks, src_coords, bounds)) => {
                     let at = src_coords.output(out).map(|v| (v + 0.5).floor() as i32);
@@ -369,18 +390,19 @@ impl Engine {
         let timeout = self.timeout_of(actor);
         let legacy = wants_legacy(expression).then(|| Legacy::build(&*world));
         let env = WorldEnv { world: &*world, coords: &coords, legacy: legacy.as_ref(), current: Cell::new([0; 3]) };
-        let mut vars: HashMap<String, f64> = HashMap::new();
+        let mut slots = expr.new_slots();
+        let xyz = xyz_slots(&expr);
         let mut ops: Vec<(Pos, StateId)> = Vec::new();
         for p in cells {
             if mask.is_some_and(|m| !world.get(p).is_some_and(|s| m.hits_at(&*world, p, s))) {
                 continue;
             }
             env.current.set(p);
-            set_vars(&mut vars, &coords, p);
-            if let Err(e) = expr.run_in(&mut vars, &env, Some(timeout)) {
+            let set = set_vars(&mut slots, &xyz, &coords, p);
+            if let Err(e) = expr.run_slots(&mut slots, &env, Some(timeout)) {
                 return Reply::err(e);
             }
-            let out = coords.output([vars["x"], vars["y"], vars["z"]]);
+            let out = coords.output(xyz_after(&slots, &xyz, set));
             let src = out.map(|v| (v + 0.5).floor() as i32);
             if let Some(s) = world.get(src) {
                 ops.push((p, s));

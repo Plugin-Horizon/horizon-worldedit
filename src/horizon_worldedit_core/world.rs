@@ -53,6 +53,17 @@ pub trait World {
     fn is_air(&self, state: StateId) -> bool {
         self.describe(state).is_air()
     }
+    /// Whether a block of `state` can carry a block entity (`BlockState.hasBlockEntity()`): where it cannot, an edit does not
+    /// ask `block_entity_at` for the old data. The default says yes for every state, so every block is asked.
+    fn may_hold_block_entity(&self, _state: StateId) -> bool {
+        true
+    }
+    /// Every block of the box `min..=max` (inclusive corners), x-major, then z, then y (the order of `Cuboid::positions`),
+    /// with `UNKNOWN_STATE` where `get` would say `None`. `None` where the game cannot read a box in bulk: the caller then
+    /// reads block by block.
+    fn read_box(&self, _min: Pos, _max: Pos) -> Option<Vec<StateId>> {
+        None
+    }
     /// Writes `writes` (each one differs from what is there), and says how many changed.
     fn write(&mut self, writes: &[(Pos, StateId)]) -> usize;
     /// Asks the game to load these chunks (x, z) and keep them until `release_chunks`, generating one the save lacks. Never
