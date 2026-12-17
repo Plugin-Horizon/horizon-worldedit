@@ -78,9 +78,34 @@ fn log(line: &str) {
 #[derive(Default)]
 struct States {
     by_id: Vec<HostState>,
-    ids: HashMap<HostState, u32>,
+    ids: we::fast::QuickMap<HostState, u32>,
+    /// The state interned last: a read along a column meets the same state again and again.
+    last: Option<(HostState, u32)>,
     /// The core's name-and-properties form of each id, filled on first use.
     described: HashMap<u32, we::BlockState>,
+    /// Whether a block of the id can carry a block entity (`BlockState.hasBlockEntity()`), by id.
+    holds: we::fast::StateFlags,
+}
+
+impl States {
+    fn intern(&mut self, state: HostState) -> u32 {
+        if let Some((last, id)) = self.last {
+            if last == state {
+                return id;
+            }
+        }
+        let id = match self.ids.get(&state) {
+            Some(&id) => id,
+            None => {
+                let id = self.by_id.len() as u32;
+                self.by_id.push(state);
+                self.ids.insert(state, id);
+                id
+            }
+        };
+        self.last = Some((state, id));
+        id
+    }
 }
 
 thread_local! {
@@ -88,16 +113,7 @@ thread_local! {
 }
 
 fn intern(state: HostState) -> u32 {
-    STATES.with(|s| {
-        let mut s = s.borrow_mut();
-        if let Some(&id) = s.ids.get(&state) {
-            return id;
-        }
-        let id = s.by_id.len() as u32;
-        s.by_id.push(state);
-        s.ids.insert(state, id);
-        id
-    })
+    STATES.with(|s| s.borrow_mut().intern(state))
 }
 
 fn host_state(id: u32) -> Option<HostState> {
@@ -503,6 +519,9 @@ thread_local! {
     static HELD: RefCell<HashMap<(String, i32, i32), (Option<mod_api::ChunkRequestTicket>, u32)>> = RefCell::new(HashMap::new());
 }
 
+/// The most blocks `read_box` reads in one call (the editor asks for at most a few tens of millions).
+const READ_BOX_MAX: usize = 1 << 26;
+
 struct GameWorld<'h> {
     host: &'h mut dyn ServerHost,
     level: LevelRef,
@@ -535,6 +554,139 @@ impl we::World for GameWorld<'_> {
 
     fn max_y(&self) -> i32 {
         self.min_y + self.height - 1
+    }
+
+    /// From the kept description, without copying it (the default copies the name and every property each time).
+    fn is_air(&self, state: we::StateId) -> bool {
+        if let Some(air) = STATES.with(|s| s.borrow().described.get(&state).map(we::BlockState::is_air)) {
+            return air;
+        }
+        self.describe(state).is_air()
+    }
+
+    fn may_hold_block_entity(&self, state: we::StateId) -> bool {
+        let Some(host) = host_state(state) else { return true };
+        if let Some(known) = STATES.with(|s| s.borrow().holds.peek(state)) {
+            return known;
+        }
+        // A state the game cannot say anything about may hold one: it is asked for, as before.
+        let holds = self.host.block_states().has_block_entity(host).unwrap_or(true);
+        STATES.with(|s| s.borrow_mut().holds.put(state, holds));
+        holds
+    }
+
+    /// One `section_blocks` call per chunk section the box reaches (4096 blocks), instead of one host call per block. A
+    /// section the game does not hand over (its chunk is not loaded, ...) is read block by block, as before.
+    fn read_box(&self, min: we::Pos, max: we::Pos) -> Option<Vec<we::StateId>> {
+        let size = |a: usize| (i64::from(max[a]) - i64::from(min[a]) + 1).max(0) as usize;
+        let (sx, sy, sz) = (size(0), size(1), size(2));
+        let total = sx.checked_mul(sy)?.checked_mul(sz)?;
+        if total == 0 || total > READ_BOX_MAX {
+            return None;
+        }
+        let mut out = vec![we::world::UNKNOWN_STATE; total];
+        let (y0, y1) = (min[1].max(self.min_y), max[1].min(self.min_y + self.height - 1));
+        if y0 > y1 {
+            return Some(out);
+        }
+        let at = |x: i32, y: i32, z: i32| ((x - min[0]) as usize * sz + (z - min[2]) as usize) * sy + (y - min[1]) as usize;
+        for cx in min[0] >> 4..=max[0] >> 4 {
+            let (x0, x1) = (min[0].max(cx << 4), max[0].min((cx << 4) + 15));
+            for cz in min[2] >> 4..=max[2] >> 4 {
+                let (z0, z1) = (min[2].max(cz << 4), max[2].min((cz << 4) + 15));
+                for sy_ in y0 >> 4..=y1 >> 4 {
+                    let (ya, yb) = (y0.max(sy_ << 4), y1.min((sy_ << 4) + 15));
+                    match self.level.section_blocks(&*self.host, [cx, sy_, cz]).filter(|v| v.len() == 4096) {
+                        Some(section) => STATES.with(|s| {
+                            let mut s = s.borrow_mut();
+                            for x in x0..=x1 {
+                                for z in z0..=z1 {
+                                    for y in ya..=yb {
+                                        out[at(x, y, z)] = s.intern(section[(((y & 15) << 8) | ((z & 15) << 4) | (x & 15)) as usize]);
+                                    }
+                                }
+                            }
+                        }),
+                        None => {
+                            for x in x0..=x1 {
+                                for z in z0..=z1 {
+                                    for y in ya..=yb {
+                                        out[at(x, y, z)] = we::World::get(self, [x, y, z]).unwrap_or(we::world::UNKNOWN_STATE);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Some(out)
+    }
+
+    /// The old blocks a big edit keeps for `//undo`, read a chunk section at a time.
+    fn read_runs(&mut self, runs: &[(i32, i32, i32, u32)]) -> Option<Vec<we::StateId>> {
+        let mut sections: HashMap<[i32; 3], Option<Vec<HostState>>> = HashMap::new();
+        let mut out = Vec::with_capacity(runs.iter().map(|r| r.3 as usize).sum());
+        let top = self.min_y + self.height - 1;
+        for &(x, z, y, height) in runs {
+            let end = y.saturating_add(height as i32);
+            let mut y = y;
+            // A column piece at a time within one section: the section is looked up once per 16 blocks.
+            while y < end {
+                if y < self.min_y || y > top {
+                    out.push(we::world::UNKNOWN_STATE);
+                    y += 1;
+                    continue;
+                }
+                let stop = end.min(((y >> 4) << 4) + 16).min(top + 1);
+                let key = [x >> 4, y >> 4, z >> 4];
+                match sections.entry(key).or_insert_with(|| self.level.section_blocks(&*self.host, key).filter(|v| v.len() == 4096)) {
+                    Some(v) => STATES.with(|s| {
+                        let mut s = s.borrow_mut();
+                        for y in y..stop {
+                            out.push(s.intern(v[(((y & 15) << 8) | ((z & 15) << 4) | (x & 15)) as usize]));
+                        }
+                    }),
+                    None => {
+                        for y in y..stop {
+                            out.push(we::World::get(self, [x, y, z]).unwrap_or(we::world::UNKNOWN_STATE));
+                        }
+                    }
+                }
+                y = stop;
+            }
+        }
+        Some(out)
+    }
+
+    /// Writes runs with a state each in one bulk edit (the undo of a big edit); `None` when the game refuses it, then the
+    /// editor writes block by block.
+    fn write_runs(&mut self, runs: &[(i32, i32, i32, u32, we::StateId)]) -> Option<u64> {
+        if runs.is_empty() {
+            return Some(0);
+        }
+        let mut palette: Vec<HostState> = Vec::new();
+        let mut slot: HashMap<we::StateId, u32> = HashMap::new();
+        let mut list = Vec::with_capacity(runs.len());
+        for &(x, z, y, height, state) in runs {
+            let block = match slot.get(&state) {
+                Some(&b) => b,
+                None => {
+                    palette.push(host_state(state)?);
+                    slot.insert(state, palette.len() as u32 - 1);
+                    palette.len() as u32 - 1
+                }
+            };
+            list.push(BlockRun { x, z, y, height, surface: None, block, only: None });
+        }
+        let edit = BlockEdit { palette, filters: Vec::new(), runs: list, ..Default::default() };
+        match self.host.edit_blocks(&self.dimension, &edit) {
+            Ok(n) => Some(n),
+            Err(e) => {
+                log(&format!("bulk undo refused ({e}); writing block by block"));
+                None
+            }
+        }
     }
 
     fn hold_chunks(&mut self, chunks: &[[i32; 2]]) {
@@ -1492,9 +1644,12 @@ impl Hooks for Mod {
             }
         }
         let dimension = event.level.dimension_id().to_string();
-        let done = {
+        // Nothing queued and no big edit: the level is not looked up (every tick of every level).
+        let done = if we::with(|e| e.has_tick_work()) {
             let Some(mut world) = GameWorld::new(&mut *host, &dimension) else { return };
             we::with(|e| e.tick(&mut world, &dimension))
+        } else {
+            Vec::new()
         };
         for uuid in done {
             if let Some(player) = player_by_uuid(&*host, uuid) {

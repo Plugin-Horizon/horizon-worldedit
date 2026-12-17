@@ -15,6 +15,7 @@ pub mod complete;
 pub mod config;
 pub mod edit;
 pub mod engine;
+pub mod fast;
 pub mod heightmap;
 pub mod legacy;
 pub mod nbt;

@@ -3,6 +3,8 @@
 
 use crate::horizon_worldedit_core::block::{flip_y_state, mirror_state, rotate_state, BlockState, Mirror, Rotation};
 use crate::horizon_worldedit_core::nbt::Tag;
+use crate::horizon_worldedit_core::edit::BoxStates;
+use crate::horizon_worldedit_core::fast::{pos_map, QuickMap, StateFlags};
 use crate::horizon_worldedit_core::region::{add, Cuboid, Dir};
 use crate::horizon_worldedit_core::world::{Pos, StateId, World};
 use std::collections::HashMap;
@@ -52,11 +54,13 @@ impl Clipboard {
     pub fn copy(world: &dyn World, region: &Cuboid, origin: Pos, dimension: &str) -> Result<Self, String> {
         let mut blocks = Vec::with_capacity(region.volume() as usize);
         let mut entities = HashMap::new();
-        let mut air: HashMap<StateId, bool> = HashMap::new();
+        let (mut air, mut holds) = (StateFlags::default(), StateFlags::default());
+        // The region in one bulk read where the game can.
+        let known = BoxStates::read(world, region);
         for p in region.positions() {
-            let state = world.get(p).ok_or_else(|| format!("Part of the selection ({}, {}, {}) is not loaded", p[0], p[1], p[2]))?;
+            let state = known.as_ref().map_or_else(|| world.get(p), |k| k.get(p)).ok_or_else(|| format!("Part of the selection ({}, {}, {}) is not loaded", p[0], p[1], p[2]))?;
             let rel = [p[0] - origin[0], p[1] - origin[1], p[2] - origin[2]];
-            if !*air.entry(state).or_insert_with(|| world.is_air(state)) {
+            if !air.get(state, || world.is_air(state)) && holds.get(state, || world.may_hold_block_entity(state)) {
                 if let Some(tag) = world.block_entity_at(p) {
                     entities.insert(rel, tag);
                 }
@@ -91,9 +95,10 @@ impl Clipboard {
     }
     /// The writes a paste at `at` makes: the blocks moved there, air left out with `skip_air`.
     pub fn writes(&self, world: &dyn World, at: Pos, skip_air: bool) -> Vec<(Pos, StateId)> {
+        let mut air = StateFlags::default();
         self.blocks
             .iter()
-            .filter(|(_, s)| !(skip_air && world.is_air(*s)))
+            .filter(|(_, s)| !(skip_air && air.get(*s, || world.is_air(*s))))
             .map(|&(p, s)| (add(at, p), s))
             .collect()
     }
@@ -107,11 +112,12 @@ impl Clipboard {
         let whole = quarters.round();
         let exact = (quarters - whole).abs() < 1e-9;
         let rotation = Rotation::from_quarter_turns(whole.rem_euclid(4.0) as u8);
-        let mut turned_state: HashMap<StateId, StateId> = HashMap::new();
+        let mut turned_state: QuickMap<StateId, StateId> = QuickMap::default();
         let mut blocks = Vec::with_capacity(self.blocks.len());
         let mut entities = HashMap::new();
+        let mut air = StateFlags::default();
         for &(p, s) in &self.blocks {
-            if world.is_air(s) {
+            if air.get(s, || world.is_air(s)) {
                 continue;
             }
             let (fx, fz) = (f64::from(p[0]), f64::from(p[2]));
@@ -280,7 +286,7 @@ impl Clipboard {
     /// states turn only for whole quarter turns.
     pub fn rotate_any(&mut self, world: &dyn World, degrees: f64) {
         let (blocks, entities) = self.turned(world, degrees);
-        let mut last: HashMap<Pos, StateId> = HashMap::new();
+        let mut last = pos_map(blocks.len());
         for (p, s) in blocks {
             last.insert(p, s);
         }
@@ -314,7 +320,7 @@ impl Clipboard {
         }
     }
     fn map(&mut self, world: &dyn World, at: impl Fn(Pos) -> Pos, state: impl Fn(&BlockState) -> BlockState, yaw: impl Fn(f32) -> f32) {
-        let mut turned: HashMap<StateId, StateId> = HashMap::new();
+        let mut turned: QuickMap<StateId, StateId> = QuickMap::default();
         for (p, s) in &mut self.blocks {
             *p = at(*p);
             *s = *turned.entry(*s).or_insert_with(|| {

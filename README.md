@@ -77,7 +77,10 @@ vanilla's, so they are told apart by their arguments (`is_shadowed`): `//rotate 
 - **Bulk writes.** Edits go to Horizon's `native_edit_blocks` as column runs (a chunk section packed once, no
   neighbour updates, no drops, light recomputed, chunks resent whole), with `native_set_block` as the fallback.
 - **No freeze.** An edit bigger than `blocks_per_tick` (200,000) writes that many blocks now and the rest over the
-  next ticks; the player is told when it is done, and can't start another edit until then.
+  next ticks; the player is told when it is done, and can't start another edit until then. An edit over ten million
+  blocks (or reaching into chunks that are not loaded) is worked off in tiles for `big_edit_tick_ms` (40) of each tick.
+- **Bulk reads.** An edit reads its region a chunk section (4096 blocks) at a time, not block by block, and asks for
+  block entity data only of blocks that can carry it.
 - **Selection outline.** The selection is outlined by a structure block only its player sees (WorldEdit's
   server-side CUI), for boxes up to 48 blocks a side.
 - **Schematics stay in their folder.** Names may have subfolders but no `..`, no absolute path, no symlink.
@@ -92,6 +95,7 @@ Written with comments on first start, read again whenever it is saved:
 | `node_levels` | `{}` | (per-node minimum levels, `worldedit.*` names as WorldEdit's) |
 | `max_blocks` | -1 (no limit) | `limits.max-blocks-changed` |
 | `blocks_per_tick` | 200000 | (FAWE's queue, roughly) |
+| `big_edit_tick_ms` | 40 | (this port's own: ms of a tick a sectioned edit or its undo may use) |
 | `history_size` | 15 | `history.size` |
 | `wand_item` | `minecraft:wooden_axe` | `wand-item` |
 | `max_brush_radius` / `brush_range` | 5 / 300 | `limits.max-brush-radius` |

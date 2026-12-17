@@ -11,7 +11,8 @@
 //! Before a batch is written the blocks it overwrites are read and appended to a file (`engine/bighist.rs`), so `//undo`
 //! takes such an edit back too, tile by tile. `//undo` while the edit still runs stops it first.
 
-use super::bighist::{read_old, BigHist, CoolDown, Recorder, Run};
+use super::bighist::{batch_budget, learn_ns_per_block, read_old, BigHist, CoolDown, Recorder, Run, FIRST_NS_PER_BLOCK};
+use crate::horizon_worldedit_core::edit::BoxStates;
 use super::*;
 use std::time::{Duration, Instant};
 
@@ -23,8 +24,6 @@ pub const TILE_CHUNKS: i32 = 8;
 pub const BATCH_BLOCKS: u64 = 400_000;
 /// How many tiles ahead their chunks are asked for (at most 64 chunks each, the game queues 1024 requests).
 const PREFETCH_TILES: usize = 4;
-/// How long one tick may spend on big edits.
-const TICK_BUDGET: Duration = Duration::from_millis(40);
 /// How often the player is told how far the edit is.
 const REPORT_EVERY: Duration = Duration::from_secs(3);
 /// A tile whose chunks are not there after this long is skipped (and said so).
@@ -85,6 +84,10 @@ pub(super) struct BigJob {
     recorder: Recorder,
     at_ms: i64,
     cool: CoolDown,
+    /// Batches are sized to what is left of the tick (no mask looks at a neighbour, so where a batch ends changes nothing);
+    /// otherwise every batch is `BATCH_BLOCKS`. And how long a block took lately (ns).
+    adaptive: bool,
+    ns_per_block: f64,
 }
 
 /// `region`'s chunk range as tile coordinates: the first tile and how many tiles along x and z.
@@ -117,11 +120,11 @@ impl BigJob {
         ([x0, x1], [z0, z1], chunks)
     }
 
-    /// The columns of the next batch: whole x-rows of the tile, `BATCH_BLOCKS` or fewer blocks.
-    fn batch(&self, cur: &Current) -> Cuboid {
+    /// The columns of the next batch: whole x-rows of the tile, `max_blocks` or fewer blocks (one row at least).
+    fn batch(&self, cur: &Current, max_blocks: u64) -> Cuboid {
         let height = (i64::from(self.region.max[1]) - i64::from(self.region.min[1]) + 1).max(1) as u64;
         let row = height * (i64::from(cur.z.1) - i64::from(cur.z.0) + 1) as u64;
-        let rows = (BATCH_BLOCKS / row.max(1)).max(1) as i64;
+        let rows = (max_blocks / row.max(1)).max(1) as i64;
         let last = (i64::from(cur.next_x) + rows - 1).min(i64::from(cur.x.1)) as i32;
         Cuboid { min: [cur.next_x, self.region.min[1], cur.z.0], max: [last, self.region.max[1], cur.z.1] }
     }
@@ -187,8 +190,17 @@ impl BigJob {
         }
         let mut writes: Vec<(Pos, StateId)> = Vec::new();
         let mut olds: Vec<StateId> = Vec::new();
+        // Every block of the batch is looked at: read them in one go where the game can (nothing is written before the end).
+        let known = match self.kind {
+            BigKind::Set | BigKind::Replace(_) => BoxStates::read(&*world, sub),
+            BigKind::Walls | BigKind::Faces => None,
+        };
         for p in self.positions(sub) {
-            let Some(old) = world.get(p) else { continue };
+            let old = match &known {
+                Some(k) => k.read_or(&*world, p),
+                None => world.get(p),
+            };
+            let Some(old) = old else { continue };
             if let BigKind::Replace(mask) = &self.kind {
                 if !mask.hits_at(&*world, p, old) {
                     continue;
@@ -261,12 +273,15 @@ impl BigJob {
                     return false;
                 }
             }
-            if Instant::now() >= deadline {
+            let now = Instant::now();
+            if now >= deadline {
                 self.current = Some(cur);
                 return false;
             }
-            let sub = self.batch(&cur);
+            let budget = if self.adaptive { batch_budget(deadline - now, self.ns_per_block, BATCH_BLOCKS) } else { BATCH_BLOCKS };
+            let sub = self.batch(&cur, budget);
             let wrote = self.do_batch(world, &sub);
+            self.ns_per_block = learn_ns_per_block(self.ns_per_block, now.elapsed(), sub.volume());
             self.changed += wrote;
             self.columns_done += (i64::from(sub.max[0] - sub.min[0] + 1) * i64::from(cur.z.1 - cur.z.0 + 1)) as u64;
             cur.next_x = sub.max[0] + 1;
@@ -327,6 +342,7 @@ impl Engine {
             _ => None,
         };
         let (first, tiles) = tile_grid(&region);
+        let neighbours = matches!(&kind, BigKind::Replace(mask) if mask.reads_neighbours()) || gmask.as_ref().is_some_and(Mask::reads_neighbours);
         let size = |a: usize| (i64::from(region.max[a]) - i64::from(region.min[a]) + 1) as u64;
         let (volume, columns_total) = (region.volume(), size(0) * size(2));
         let job = BigJob {
@@ -353,6 +369,8 @@ impl Engine {
             recorder: Recorder::new(history_file),
             at_ms: self.now_ms,
             cool: CoolDown::default(),
+            adaptive: !neighbours,
+            ns_per_block: FIRST_NS_PER_BLOCK,
         };
         let (total, fast) = (job.total(), job.native.is_some());
         self.log_lines.push(format!("big edit of {} started: {volume} blocks, {total} tiles, {}", actor.name, if fast { "native fill" } else { "block by block" }));
@@ -394,7 +412,8 @@ impl Engine {
 
     /// Works on the big edits of `dimension` for a slice of this tick.
     pub(super) fn tick_big(&mut self, world: &mut dyn World, dimension: &str) {
-        let deadline = Instant::now() + TICK_BUDGET;
+        // How long one tick may spend on big edits and their undos (`big_edit_tick_ms`).
+        let deadline = Instant::now() + Duration::from_millis(self.config.big_edit_tick_ms);
         let mut i = 0;
         while i < self.big.len() {
             if self.big[i].dimension != dimension {
@@ -432,6 +451,12 @@ impl Engine {
             i += 1;
         }
         self.tick_big_undo(world, dimension, deadline);
+    }
+
+    /// Whether `tick` has anything to do: queued writes, a big edit or a big undo. When not, the glue need not build its view
+    /// of the level for the tick.
+    pub fn has_tick_work(&self) -> bool {
+        !self.queue.is_empty() || !self.big.is_empty() || !self.big_undo.is_empty()
     }
 
     /// The chat lines the glue still has to deliver, by player.
@@ -475,6 +500,8 @@ mod tests {
             recorder: Recorder::new(PathBuf::new()),
             at_ms: 0,
             cool: CoolDown::default(),
+            adaptive: true,
+            ns_per_block: FIRST_NS_PER_BLOCK,
         }
     }
 
@@ -505,7 +532,7 @@ mod tests {
         let mut cur = Current { x: (x[0], x[1]), z: (z[0], z[1]), next_x: x[0], chunks, ready: true, waiting_since: None };
         let mut rows = 0;
         while cur.next_x <= cur.x.1 {
-            let b = job.batch(&cur);
+            let b = job.batch(&cur, BATCH_BLOCKS);
             assert_eq!(b.min[0], cur.next_x);
             rows += b.max[0] - b.min[0] + 1;
             cur.next_x = b.max[0] + 1;

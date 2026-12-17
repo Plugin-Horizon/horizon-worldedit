@@ -97,6 +97,48 @@ impl Dir {
     }
 }
 
+/// The positions of a box, x then z then y, with their count known up front (a list made from them is sized once).
+#[derive(Clone, Debug)]
+pub struct Positions {
+    lo: Pos,
+    hi: Pos,
+    cur: Pos,
+    left: u64,
+}
+
+impl Iterator for Positions {
+    type Item = Pos;
+
+    #[inline]
+    fn next(&mut self) -> Option<Pos> {
+        if self.left == 0 {
+            return None;
+        }
+        self.left -= 1;
+        let p = self.cur;
+        if self.left > 0 {
+            if self.cur[1] < self.hi[1] {
+                self.cur[1] += 1;
+            } else {
+                self.cur[1] = self.lo[1];
+                if self.cur[2] < self.hi[2] {
+                    self.cur[2] += 1;
+                } else {
+                    self.cur[2] = self.lo[2];
+                    self.cur[0] += 1;
+                }
+            }
+        }
+        Some(p)
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let n = usize::try_from(self.left).unwrap_or(usize::MAX);
+        (n, usize::try_from(self.left).ok())
+    }
+}
+
 /// A box of blocks, both corners inclusive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cuboid {
@@ -126,9 +168,11 @@ impl Cuboid {
         (c.min[1] <= c.max[1]).then_some(c)
     }
     /// Every position, x then z then y (columns stay together).
-    pub fn positions(&self) -> impl Iterator<Item = Pos> + '_ {
+    pub fn positions(&self) -> Positions {
         let (lo, hi) = (self.min, self.max);
-        (lo[0]..=hi[0]).flat_map(move |x| (lo[2]..=hi[2]).flat_map(move |z| (lo[1]..=hi[1]).map(move |y| [x, y, z])))
+        let side = |a: usize| (i64::from(hi[a]) - i64::from(lo[a]) + 1).max(0) as u64;
+        let left = side(0).saturating_mul(side(1)).saturating_mul(side(2));
+        Positions { lo, hi, cur: lo, left }
     }
     /// The four sides, full height.
     pub fn is_wall(&self, p: Pos) -> bool {
@@ -215,6 +259,15 @@ mod tests {
         assert_eq!(c.positions().filter(|&p| c.is_wall(p)).count(), 7 * (3 * 5 - 3));
         assert_eq!(c.clamp_y(66, 68).unwrap().size()[1], 3);
         assert!(c.clamp_y(80, 90).is_none());
+    }
+
+    #[test]
+    fn positions_walk_x_then_z_then_y_and_know_their_count() {
+        for c in [Cuboid::new([2, 70, -3], [0, 64, 1]), Cuboid::new([5, 5, 5], [5, 5, 5]), Cuboid::new([-1, 3, 7], [0, 3, 9]), Cuboid { min: [1, 0, 0], max: [0, 0, 0] }] {
+            let want: Vec<Pos> = (c.min[0]..=c.max[0]).flat_map(|x| (c.min[2]..=c.max[2]).flat_map(move |z| (c.min[1]..=c.max[1]).map(move |y| [x, y, z]))).collect();
+            assert_eq!(c.positions().size_hint().0, want.len());
+            assert_eq!(c.positions().collect::<Vec<_>>(), want);
+        }
     }
 
     #[test]

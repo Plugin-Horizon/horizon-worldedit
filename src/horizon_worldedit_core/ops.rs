@@ -4,6 +4,8 @@
 use crate::horizon_worldedit_core::pattern::{Mask, Pattern};
 use crate::horizon_worldedit_core::region::{add, scale, Cuboid};
 use crate::horizon_worldedit_core::nbt::Tag;
+use crate::horizon_worldedit_core::edit::BoxStates;
+use crate::horizon_worldedit_core::fast::StateFlags;
 use std::collections::{HashMap, HashSet, VecDeque};
 use crate::horizon_worldedit_core::world::{Pos, StateId, World};
 
@@ -361,9 +363,11 @@ pub fn snow_smooth(world: &dyn World, region: &Cuboid, iterations: u32, layer_bl
 /// `//stack`: the region copied `count` times next to itself toward `dir`.
 pub fn stack(world: &dyn World, region: &Cuboid, step: Pos, count: i32, skip_air: bool, only: Option<&Mask>) -> Result<(Vec<(Pos, StateId)>, usize), String> {
     let mut source = Vec::with_capacity(region.volume() as usize);
+    let mut air = StateFlags::default();
+    let known = BoxStates::read(world, region);
     for p in region.positions() {
-        let s = world.get(p).ok_or("Part of the selection is not loaded")?;
-        if !(skip_air && world.is_air(s)) && only.is_none_or(|m| m.hits_at(world, p, s)) {
+        let s = known.as_ref().map_or_else(|| world.get(p), |k| k.get(p)).ok_or("Part of the selection is not loaded")?;
+        if !(skip_air && air.get(s, || world.is_air(s))) && only.is_none_or(|m| m.hits_at(world, p, s)) {
             source.push((p, s));
         }
     }
@@ -380,9 +384,11 @@ pub fn stack(world: &dyn World, region: &Cuboid, step: Pos, count: i32, skip_air
 /// block goes to: `shifts` are the offsets of the copies.
 pub fn carried_entities(world: &dyn World, region: &Cuboid, shifts: &[Pos], only: Option<&Mask>) -> HashMap<Pos, Tag> {
     let mut out = HashMap::new();
+    let (mut air, mut holds) = (StateFlags::default(), StateFlags::default());
+    let known = BoxStates::read(world, region);
     for p in region.positions() {
-        let Some(s) = world.get(p) else { continue };
-        if world.is_air(s) || !only.is_none_or(|m| m.hits_at(world, p, s)) {
+        let Some(s) = known.as_ref().map_or_else(|| world.get(p), |k| k.get(p)) else { continue };
+        if air.get(s, || world.is_air(s)) || !only.is_none_or(|m| m.hits_at(world, p, s)) || !holds.get(s, || world.may_hold_block_entity(s)) {
             continue;
         }
         if let Some(tag) = world.block_entity_at(p) {
@@ -398,9 +404,11 @@ pub fn carried_entities(world: &dyn World, region: &Cuboid, shifts: &[Pos], only
 pub fn move_region(world: &dyn World, region: &Cuboid, by: Pos, leave: &Pattern, salt: u64, skip_air: bool, only: Option<&Mask>) -> Result<(Vec<(Pos, StateId)>, usize), String> {
     let mut placed = Vec::with_capacity(region.volume() as usize);
     let mut cleared = Vec::with_capacity(region.volume() as usize);
+    let mut air = StateFlags::default();
+    let known = BoxStates::read(world, region);
     for p in region.positions() {
-        let s = world.get(p).ok_or("Part of the selection is not loaded")?;
-        if !(skip_air && world.is_air(s)) && only.is_none_or(|m| m.hits_at(world, p, s)) {
+        let s = known.as_ref().map_or_else(|| world.get(p), |k| k.get(p)).ok_or("Part of the selection is not loaded")?;
+        if !(skip_air && air.get(s, || world.is_air(s))) && only.is_none_or(|m| m.hits_at(world, p, s)) {
             cleared.push((p, leave.pick_with(&*world, salt, p)));
             placed.push((add(p, by), s));
         }

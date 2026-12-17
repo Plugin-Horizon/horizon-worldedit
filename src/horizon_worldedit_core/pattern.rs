@@ -6,6 +6,7 @@
 
 use crate::horizon_worldedit_core::block::BlockState;
 use crate::horizon_worldedit_core::engine::expr::Expr;
+use crate::horizon_worldedit_core::fast::StateFlags;
 use crate::horizon_worldedit_core::legacy::Legacy;
 use crate::horizon_worldedit_core::nbt::Tag;
 use crate::horizon_worldedit_core::snbt;
@@ -719,7 +720,7 @@ struct Component {
 pub struct Mask {
     pub text: String,
     components: Vec<Component>,
-    seen: RefCell<HashMap<StateId, bool>>,
+    seen: RefCell<StateFlags>,
     /// Whether the answer depends on the position (then it is not remembered by state).
     positional: bool,
 }
@@ -803,7 +804,7 @@ impl Mask {
             return Err(format!("No match for '{text}'."));
         }
         let positional = components.iter().any(|c| c.entries.iter().any(|e| !matches!(e, MaskEntry::Block(_) | MaskEntry::Existing | MaskEntry::Air | MaskEntry::Solid | MaskEntry::FullCube | MaskEntry::State { .. } | MaskEntry::Tag(_))));
-        Ok(Self { text: text.to_owned(), components, seen: RefCell::new(HashMap::new()), positional })
+        Ok(Self { text: text.to_owned(), components, seen: RefCell::new(StateFlags::default()), positional })
     }
 
     /// The entries of one part; `Err(None)` for a part nothing recognizes ("No match").
@@ -907,21 +908,34 @@ impl Mask {
         }
     }
 
+    /// Whether the answer for a block can depend on the blocks beside it in x or z (`#exposed`, `~mask`, or such a part under
+    /// `>` or `<`): then an edit that writes in batches must keep its batch boundaries where they were.
+    pub fn reads_neighbours(&self) -> bool {
+        self.components.iter().any(|c| {
+            c.entries.iter().any(|e| match e {
+                MaskEntry::Exposed => true,
+                MaskEntry::Offset { single: None, .. } => true,
+                MaskEntry::Offset { sub, single: Some(_) } => sub.reads_neighbours(),
+                _ => false,
+            })
+        })
+    }
+
     pub fn existing() -> Self {
-        Self { text: "#existing".into(), components: vec![Component { entries: vec![MaskEntry::Existing], inverted: false }], seen: RefCell::new(HashMap::new()), positional: false }
+        Self { text: "#existing".into(), components: vec![Component { entries: vec![MaskEntry::Existing], inverted: false }], seen: RefCell::new(StateFlags::default()), positional: false }
     }
 
     /// Whether the block `state` passes, without a position: a part that needs one (`#region`, `=expression`, `~mask`...) does
     /// not pass.
     pub fn hits(&self, world: &dyn World, state: StateId) -> bool {
         if !self.positional {
-            if let Some(&hit) = self.seen.borrow().get(&state) {
+            if let Some(hit) = self.seen.borrow().peek(state) {
                 return hit;
             }
         }
         let hit = self.test(world, None, state);
         if !self.positional {
-            self.seen.borrow_mut().insert(state, hit);
+            self.seen.borrow_mut().put(state, hit);
         }
         hit
     }
@@ -935,24 +949,27 @@ impl Mask {
     }
 
     fn test(&self, world: &dyn World, pos: Option<Pos>, state: StateId) -> bool {
-        let described = world.describe(state);
+        // Named only when an entry looks at the name or the properties (a `%n` or `#region` part does not).
+        let named = std::cell::OnceCell::new();
+        let described = || named.get_or_init(|| world.describe(state));
         self.components.iter().all(|c| {
             c.entries.iter().any(|e| match e {
-                MaskEntry::Existing => !described.is_air(),
-                MaskEntry::Air => described.is_air(),
-                MaskEntry::Solid => is_solid_name(&described.name),
+                MaskEntry::Existing => !described().is_air(),
+                MaskEntry::Air => described().is_air(),
+                MaskEntry::Solid => is_solid_name(&described().name),
                 MaskEntry::FullCube => match world.state_outline(state) {
                     Some(boxes) => boxes.len() == 1 && boxes[0] == [0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
-                    None => is_full_cube_name(&described.name),
+                    None => is_full_cube_name(&described().name),
                 },
-                MaskEntry::Block(b) => described.matches(b) || (b.is_air() && b.properties.is_empty() && described.is_air()),
+                MaskEntry::Block(b) => described().matches(b) || (b.is_air() && b.properties.is_empty() && described().is_air()),
                 MaskEntry::State { props, strict } => {
+                    let described = described();
                     let known: Vec<_> = props.iter().filter(|(k, _)| described.properties.contains_key(k)).collect();
                     !(*strict && known.is_empty()) && known.iter().all(|(k, v)| described.properties.get(k) == Some(v))
                 }
                 MaskEntry::Exposed => {
                     // `OffsetsMask`: the block is not air and some neighbour is.
-                    !described.is_air() && pos.is_some_and(|p| SIX.iter().any(|d| world.get(crate::horizon_worldedit_core::region::add(p, *d)).is_some_and(|s| world.is_air(s))))
+                    !described().is_air() && pos.is_some_and(|p| SIX.iter().any(|d| world.get(crate::horizon_worldedit_core::region::add(p, *d)).is_some_and(|s| world.is_air(s))))
                 }
                 MaskEntry::Offset { sub, single } => pos.is_some_and(|p| match single {
                     Some(dy) => {
@@ -966,8 +983,14 @@ impl Mask {
                 }),
                 MaskEntry::Noise { density, salt } => pos.is_some_and(|p| (mix(*salt, p) >> 11) as f64 / (1u64 << 53) as f64 <= *density),
                 MaskEntry::Expression { expr, timeout_ms } => pos.is_some_and(|p| {
-                    let mut vars: HashMap<String, f64> = HashMap::from([("x".to_owned(), f64::from(p[0])), ("y".to_owned(), f64::from(p[1])), ("z".to_owned(), f64::from(p[2]))]);
-                    expr.run_in(&mut vars, &crate::horizon_worldedit_core::engine::expr::NoEnvPublic, Some(*timeout_ms)).is_ok_and(|v| v > 0.0)
+                    // A fresh set of variables per block: only x, y and z are given.
+                    let mut slots = expr.new_slots();
+                    for (a, name) in ["x", "y", "z"].into_iter().enumerate() {
+                        if let Some(i) = expr.slot(name) {
+                            slots[i] = Some(f64::from(p[a]));
+                        }
+                    }
+                    expr.run_slots(&mut slots, &crate::horizon_worldedit_core::engine::expr::NoEnvPublic, Some(*timeout_ms)).is_ok_and(|v| v > 0.0)
                 }),
                 MaskEntry::Biomes(list) => pos.is_some_and(|p| world.biome_at(p).is_some_and(|b| list.iter().any(|x| *x == b))),
                 MaskEntry::Tag(tag) => world.block_in_tag(state, tag).unwrap_or(false),

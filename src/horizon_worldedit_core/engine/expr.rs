@@ -15,7 +15,7 @@ const MAX_ITERATIONS: u32 = 256;
 #[derive(Clone, Debug)]
 enum E {
     Num(f64),
-    Id(String, usize),
+    Id(Name, usize),
     Neg(Box<E>),
     Not(Box<E>),
     Complement(Box<E>),
@@ -24,9 +24,31 @@ enum E {
     And(Box<E>, Box<E>),
     Or(Box<E>, Box<E>),
     Ternary(Box<E>, Box<S>, Box<S>),
-    Assign(String, Option<Op>, Box<E>, usize),
-    Crement { name: String, delta: f64, post: bool, pos: usize },
+    Assign(Name, Option<Op>, Box<E>, usize),
+    Crement { name: Name, delta: f64, post: bool, pos: usize },
     Call(String, Vec<E>, usize),
+}
+
+/// A variable of the expression: its name, its slot in the run's variable list (numbered at parse time, so a run looks a
+/// variable up by index, not by name), and its value when it is one of the constants `e`, `pi`, `true`, `false`.
+#[derive(Clone, Debug)]
+struct Name {
+    text: String,
+    slot: usize,
+    constant: Option<f64>,
+}
+
+impl std::ops::Deref for Name {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.text
+    }
+}
+
+impl std::fmt::Display for Name {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -55,7 +77,7 @@ enum S {
     While(E, Box<S>, usize),
     Do(Box<S>, E, usize),
     For { init: E, cond: E, update: E, body: Box<S>, pos: usize },
-    Range { counter: String, first: E, last: E, body: Box<S>, pos: usize },
+    Range { counter: Name, first: E, last: E, body: Box<S>, pos: usize },
     Break,
     Continue,
     Return(E),
@@ -81,8 +103,16 @@ impl ExprEnv for NoEnvPublic {
 
 type Buffer = HashMap<i32, Box<[f64; 1024]>>;
 
+/// The variables of a run, by name. Every identifier of the expression is looked up here once per block: the quick hasher
+/// keeps that cheap.
+pub type Vars = HashMap<String, f64, crate::horizon_worldedit_core::fast::QuickBuild>;
+
 pub struct Expr {
     program: Vec<S>,
+    /// Every variable name the program uses, by slot.
+    symbols: Vec<String>,
+    /// Whether the program has a loop: only a loop checks the time limit, so a run of one without asks for no clock.
+    loops: bool,
     /// The megabuffer of this expression (`megabuf`, `closest`).
     megabuf: Mutex<Buffer>,
 }
@@ -181,6 +211,8 @@ fn lex(text: &str) -> Result<Vec<(T, usize)>, String> {
 struct P {
     t: Vec<(T, usize)>,
     at: usize,
+    /// The variable names met so far, by slot.
+    symbols: Vec<String>,
 }
 
 type PR<X> = Result<X, String>;
@@ -359,6 +391,19 @@ impl P {
         Ok(s)
     }
 
+    /// The variable `text`, with its slot (a new one the first time the name is met).
+    fn name(&mut self, text: String) -> Name {
+        let slot = match self.symbols.iter().position(|s| *s == text) {
+            Some(i) => i,
+            None => {
+                self.symbols.push(text.clone());
+                self.symbols.len() - 1
+            }
+        };
+        let constant = constant(&text);
+        Name { text, slot, constant }
+    }
+
     fn expression(&mut self) -> PR<E> {
         // `ID assignmentOperator expression`
         if let T::Id(name) = self.peek().clone() {
@@ -377,6 +422,7 @@ impl P {
                 if let Some(op) = op {
                     if !self.keyword() {
                         self.at += 2;
+                        let name = self.name(name);
                         return Ok(E::Assign(name, op, Box::new(self.expression()?), pos));
                     }
                 }
@@ -505,7 +551,7 @@ impl P {
             if self.eat(tok) {
                 let T::Id(name) = self.peek().clone() else { return Err(perr(self.pos(), &format!("mismatched input {}, expecting an identifier", self.describe()))) };
                 self.at += 1;
-                return Ok(E::Crement { name, delta, post: false, pos });
+                return Ok(E::Crement { name: self.name(name), delta, post: false, pos });
             }
         }
         if self.eat("+") {
@@ -530,7 +576,7 @@ impl P {
             for (tok, delta) in [("++", 1.0), ("--", -1.0)] {
                 if self.next_is_punct(tok) && !self.keyword() {
                     self.at += 2;
-                    return Ok(E::Crement { name, delta, post: true, pos });
+                    return Ok(E::Crement { name: self.name(name), delta, post: true, pos });
                 }
             }
         }
@@ -566,7 +612,7 @@ impl P {
                     self.expect(")")?;
                     Ok(E::Call(name, args, pos))
                 } else {
-                    Ok(E::Id(name, pos))
+                    Ok(E::Id(self.name(name), pos))
                 }
             }
             T::P("(") => {
@@ -631,7 +677,7 @@ impl Validator {
         match e {
             E::Num(_) => {}
             E::Id(name, pos) => {
-                if !self.bound.iter().any(|b| b == name) {
+                if !self.bound.iter().any(|b| b.as_str() == &**name) {
                     self.fail(*pos, format!("Variable '{name}' is not bound"));
                 }
             }
@@ -650,7 +696,7 @@ impl Validator {
                 self.expr(value);
             }
             E::Crement { name, pos, .. } => {
-                if !self.bound.iter().any(|b| b == name) {
+                if !self.bound.iter().any(|b| b.as_str() == &**name) {
                     self.fail(*pos, format!("Variable '{name}' is not bound"));
                 }
             }
@@ -747,8 +793,19 @@ fn constant(name: &str) -> Option<f64> {
     }
 }
 
+/// Sets a variable; the name is copied only the first time (a run per block sets the same few names again and again).
+pub(crate) fn set_var(vars: &mut Vars, name: &str, value: f64) {
+    match vars.get_mut(name) {
+        Some(v) => *v = value,
+        None => {
+            vars.insert(name.to_owned(), value);
+        }
+    }
+}
+
 struct Run<'a> {
-    vars: &'a mut HashMap<String, f64>,
+    /// The variables by slot (`Expr::symbols`); `None`: not set yet.
+    slots: &'a mut [Option<f64>],
     env: &'a dyn ExprEnv,
     deadline: Option<Instant>,
     expr: &'a Expr,
@@ -762,32 +819,36 @@ impl Run<'_> {
         Ok(())
     }
 
-    fn get(&self, name: &str, pos: usize) -> ER {
-        if let Some(v) = constant(name) {
+    fn get(&self, name: &Name, pos: usize) -> ER {
+        if let Some(v) = name.constant {
             return Ok(v);
         }
-        match self.vars.get(name) {
-            Some(v) => Ok(*v),
+        match self.slots[name.slot] {
+            Some(v) => Ok(v),
             None => fail(pos, format!("'{name}' is not initialized yet")),
         }
     }
 
-    fn variable(&self, name: &str, pos: usize) -> ER {
-        if constant(name).is_some() {
+    fn variable(&self, name: &Name, pos: usize) -> ER {
+        if name.constant.is_some() {
             return fail(pos, format!("'{name}' is not a variable"));
         }
-        match self.vars.get(name) {
-            Some(v) => Ok(*v),
+        match self.slots[name.slot] {
+            Some(v) => Ok(v),
             None => fail(pos, format!("'{name}' is not initialized yet")),
         }
     }
 
-    fn init(&mut self, name: &str, pos: usize) -> Result<(), Ctl> {
-        if constant(name).is_some() {
+    fn init(&mut self, name: &Name, pos: usize) -> Result<(), Ctl> {
+        if name.constant.is_some() {
             return fail(pos, format!("Cannot overwrite non-variable '{name}'"));
         }
-        self.vars.entry(name.to_owned()).or_insert(0.0);
+        self.slots[name.slot].get_or_insert(0.0);
         Ok(())
+    }
+
+    fn set(&mut self, name: &Name, value: f64) {
+        self.slots[name.slot] = Some(value);
     }
 
     fn exprs(&mut self, e: &E) -> ER {
@@ -836,12 +897,12 @@ impl Run<'_> {
                         binary(*op, old, arg)
                     }
                 };
-                self.vars.insert(name.clone(), result);
+                self.set(name, result);
                 result
             }
             E::Crement { name, delta, post, pos } => {
                 let old = self.variable(name, *pos)?;
-                self.vars.insert(name.clone(), old + delta);
+                self.set(name, old + delta);
                 if *post {
                     old
                 } else {
@@ -923,7 +984,7 @@ impl Run<'_> {
                 while i <= last {
                     self.iteration(n, *pos)?;
                     n += 1;
-                    self.vars.insert(counter.clone(), i);
+                    self.set(counter, i);
                     if !self.body(body, &mut result)? {
                         break;
                     }
@@ -990,10 +1051,11 @@ impl Run<'_> {
         self.check_deadline()
     }
 
-    fn id_arg(args: &[E], i: usize) -> &str {
+    /// The variable passed by name as argument `i` (the validator makes sure it is one).
+    fn id_arg(args: &[E], i: usize, pos: usize) -> Result<&Name, Ctl> {
         match args.get(i) {
-            Some(E::Id(name, _)) => name.as_str(),
-            _ => "",
+            Some(E::Id(name, _)) => Ok(name),
+            _ => fail(pos, "'' is not initialized yet"),
         }
     }
 
@@ -1001,19 +1063,19 @@ impl Run<'_> {
         // Variable arguments are passed by name.
         match name {
             "rotate" => {
-                let (xn, yn) = (Self::id_arg(args, 0), Self::id_arg(args, 1));
                 let angle = self.exprs(&args[2])?;
+                let (xn, yn) = (Self::id_arg(args, 0, pos)?, Self::id_arg(args, 1, pos)?);
                 let (x, y) = (self.variable(xn, pos)?, self.variable(yn, pos)?);
                 let (s, c) = angle.sin_cos();
-                self.vars.insert(xn.to_owned(), x * c - y * s);
-                self.vars.insert(yn.to_owned(), x * s + y * c);
+                self.set(xn, x * c - y * s);
+                self.set(yn, x * s + y * c);
                 return Ok(0.0);
             }
             "swap" => {
-                let (xn, yn) = (Self::id_arg(args, 0), Self::id_arg(args, 1));
+                let (xn, yn) = (Self::id_arg(args, 0, pos)?, Self::id_arg(args, 1, pos)?);
                 let (x, y) = (self.variable(xn, pos)?, self.variable(yn, pos)?);
-                self.vars.insert(xn.to_owned(), y);
-                self.vars.insert(yn.to_owned(), x);
+                self.set(xn, y);
+                self.set(yn, x);
                 return Ok(0.0);
             }
             "query" | "queryAbs" | "queryRel" => {
@@ -1035,8 +1097,8 @@ impl Run<'_> {
                 let hit = (want[0] == -1.0 || type_id == want[0]) && (want[1] == -1.0 || data == want[1]);
                 for (i, got) in [type_id, data].into_iter().enumerate() {
                     if let E::Id(n, _) = &args[3 + i] {
-                        if constant(n).is_none() {
-                            self.vars.insert(n.clone(), got);
+                        if n.constant.is_none() {
+                            self.set(n, got);
                         }
                     }
                 }
@@ -1203,13 +1265,38 @@ fn binary(op: Op, l: f64, r: f64) -> f64 {
     }
 }
 
+/// Whether a statement has a loop in it (`while`, `do`, `for`), also inside a `?:` branch.
+fn stmt_loops(s: &S) -> bool {
+    match s {
+        S::While(..) | S::Do(..) | S::For { .. } | S::Range { .. } => true,
+        S::Block(v) => v.iter().any(stmt_loops),
+        S::If(c, a, b) => expr_loops(c) || stmt_loops(a) || b.as_deref().is_some_and(stmt_loops),
+        S::Return(e) | S::Expr(e) => expr_loops(e),
+        S::Switch { target, cases, default, .. } => {
+            expr_loops(target) || cases.iter().any(|(_, body)| body.iter().any(stmt_loops)) || default.as_ref().is_some_and(|body| body.iter().any(stmt_loops))
+        }
+        S::Break | S::Continue | S::Empty => false,
+    }
+}
+
+fn expr_loops(e: &E) -> bool {
+    match e {
+        E::Num(_) | E::Id(..) | E::Crement { .. } => false,
+        E::Neg(a) | E::Not(a) | E::Complement(a) | E::Factorial(a) => expr_loops(a),
+        E::Bin(_, a, b) | E::And(a, b) | E::Or(a, b) => expr_loops(a) || expr_loops(b),
+        E::Ternary(c, a, b) => expr_loops(c) || stmt_loops(a) || stmt_loops(b),
+        E::Assign(_, _, v, _) => expr_loops(v),
+        E::Call(_, args, _) => args.iter().any(expr_loops),
+    }
+}
+
 impl Expr {
     /// Parses `text`; the names in `known` are the variables the caller provides.
     pub fn parse_with(text: &str, known: &[&str]) -> Result<Expr, String> {
         if text.is_empty() {
             return Err("Expression cannot be empty string.".into());
         }
-        let mut p = P { t: lex(text)?, at: 0 };
+        let mut p = P { t: lex(text)?, at: 0, symbols: Vec::new() };
         let program = p.statements_until(None)?;
         if !matches!(p.peek(), T::End) {
             return Err(perr(p.pos(), &format!("extraneous input {}", p.describe())));
@@ -1219,7 +1306,8 @@ impl Expr {
         if let Some(problem) = v.problem {
             return Err(problem);
         }
-        Ok(Expr { program, megabuf: Mutex::new(HashMap::new()) })
+        let loops = program.iter().any(stmt_loops);
+        Ok(Expr { program, symbols: p.symbols, loops, megabuf: Mutex::new(HashMap::new()) })
     }
 
     /// Parses `text` with no variables given by the caller.
@@ -1229,14 +1317,39 @@ impl Expr {
 
     /// Runs the expression: `vars` holds the variables the caller provides and receives every assignment. The value of the last
     /// statement.
-    pub fn run(&self, vars: &mut HashMap<String, f64>) -> Result<f64, String> {
+    pub fn run(&self, vars: &mut Vars) -> Result<f64, String> {
         self.run_in(vars, &NoEnvPublic, None)
     }
 
     /// [`Expr::run`] with an environment for `query` and a time limit in milliseconds (negative: none).
-    pub fn run_in(&self, vars: &mut HashMap<String, f64>, env: &dyn ExprEnv, timeout_ms: Option<i64>) -> Result<f64, String> {
-        let deadline = timeout_ms.filter(|t| *t >= 0).map(|t| Instant::now() + std::time::Duration::from_millis(t as u64));
-        let mut run = Run { vars, env, deadline, expr: self };
+    pub fn run_in(&self, vars: &mut Vars, env: &dyn ExprEnv, timeout_ms: Option<i64>) -> Result<f64, String> {
+        let mut slots: Vec<Option<f64>> = self.symbols.iter().map(|name| vars.get(name.as_str()).copied()).collect();
+        let result = self.run_slots(&mut slots, env, timeout_ms);
+        // Whatever the run set (also when it failed half way) is in `vars` afterwards.
+        for (name, value) in self.symbols.iter().zip(&slots) {
+            if let Some(v) = value {
+                set_var(vars, name, *v);
+            }
+        }
+        result
+    }
+
+    /// The slot of the variable `name` in the list `run_slots` takes, `None` when the expression does not use it.
+    pub fn slot(&self, name: &str) -> Option<usize> {
+        self.symbols.iter().position(|s| s == name)
+    }
+
+    /// An empty variable list for `run_slots`: one slot per variable the expression uses, none set.
+    pub fn new_slots(&self) -> Vec<Option<f64>> {
+        vec![None; self.symbols.len()]
+    }
+
+    /// [`Expr::run_in`] for a caller that runs the expression once per block: the variables are a list by slot
+    /// (`new_slots`, `slot`) that the caller keeps from one run to the next, so no name is looked up while it runs.
+    pub fn run_slots(&self, slots: &mut [Option<f64>], env: &dyn ExprEnv, timeout_ms: Option<i64>) -> Result<f64, String> {
+        debug_assert_eq!(slots.len(), self.symbols.len());
+        let deadline = timeout_ms.filter(|t| *t >= 0 && self.loops).map(|t| Instant::now() + std::time::Duration::from_millis(t as u64));
+        let mut run = Run { slots, env, deadline, expr: self };
         match run.seq(&self.program) {
             Ok(Some(v)) | Err(Ctl::Return(v)) => Ok(v),
             Ok(None) => Err("Evaluation error: Expression must result in a value".into()),
@@ -1251,7 +1364,7 @@ mod tests {
     use super::*;
 
     fn run(text: &str, vars: &[(&str, f64)]) -> f64 {
-        let mut m: HashMap<String, f64> = vars.iter().map(|(k, v)| (k.to_string(), *v)).collect();
+        let mut m: Vars = vars.iter().map(|(k, v)| (k.to_string(), *v)).collect();
         let names: Vec<&str> = vars.iter().map(|(k, _)| *k).collect();
         Expr::parse_with(text, &names).unwrap().run(&mut m).unwrap()
     }
@@ -1259,7 +1372,7 @@ mod tests {
     fn err(text: &str) -> String {
         match Expr::parse(text) {
             Err(e) => e,
-            Ok(e) => e.run(&mut HashMap::new()).unwrap_err(),
+            Ok(e) => e.run(&mut Vars::default()).unwrap_err(),
         }
     }
 
@@ -1319,10 +1432,10 @@ mod tests {
         assert_eq!(run("megabuf(3, 9); megabuf(3) + megabuf(4)", &[]), 9.0);
         assert_eq!(run("gmegabuf(1030, 4); gmegabuf(1030)", &[]), 4.0);
         assert_eq!(run("megabuf(0,1);megabuf(1,1);megabuf(2,1);megabuf(3,5);megabuf(4,5);megabuf(5,5); closest(4,4,4, 0, 2, 3)", &[]), 3.0);
-        let mut m: HashMap<String, f64> = HashMap::from([("x".into(), 1.0), ("y".into(), 2.0)]);
+        let mut m: Vars = [("x".into(), 1.0), ("y".into(), 2.0)].into_iter().collect();
         Expr::parse_with("swap(x, y)", &["x", "y"]).unwrap().run(&mut m).unwrap();
         assert_eq!((m["x"], m["y"]), (2.0, 1.0));
-        let mut m: HashMap<String, f64> = HashMap::from([("x".into(), 1.0), ("y".into(), 0.0)]);
+        let mut m: Vars = [("x".into(), 1.0), ("y".into(), 0.0)].into_iter().collect();
         Expr::parse_with("rotate(x, y, pi/2)", &["x", "y"]).unwrap().run(&mut m).unwrap();
         assert!(m["x"].abs() < 1e-12 && (m["y"] - 1.0).abs() < 1e-12);
     }
@@ -1350,9 +1463,32 @@ mod tests {
     }
 
     #[test]
+    fn variables_live_in_slots_and_reach_the_callers_map() {
+        // `run_in`: what a run sets is in the map afterwards, also when the run fails after setting it.
+        let e = Expr::parse_with("a = x + 1; b = a * 2; c", &["x"]).err().unwrap();
+        assert!(e.contains("Variable 'c' is not bound"));
+        let e = Expr::parse_with("a = x + 1; b = a * 2; c = c + 1", &["x", "c"]).unwrap();
+        let mut m: Vars = [("x".into(), 1.0)].into_iter().collect();
+        assert!(e.run(&mut m).unwrap_err().contains("'c' is not initialized yet"));
+        assert_eq!((m["a"], m["b"], m.get("c")), (2.0, 4.0, None));
+        // `run_slots`: the caller's list keeps the variables from one run to the next.
+        let e = Expr::parse_with("n = n + x; n", &["x", "n"]).unwrap();
+        let (x, n) = (e.slot("x").unwrap(), e.slot("n").unwrap());
+        assert_eq!(e.slot("y"), None);
+        let mut slots = e.new_slots();
+        slots[n] = Some(0.0);
+        for (i, want) in [(1.0, 1.0), (2.0, 3.0), (3.0, 6.0)] {
+            slots[x] = Some(i);
+            assert_eq!(e.run_slots(&mut slots, &NoEnvPublic, None).unwrap(), want);
+        }
+        // Constants are no slots to write.
+        assert!(Expr::parse("pi = 3").unwrap().run(&mut Vars::default()).unwrap_err().contains("Cannot overwrite non-variable 'pi'"));
+    }
+
+    #[test]
     fn a_time_limit_stops_a_long_run() {
         let e = Expr::parse("i = 0; while (1) { for (j = 1, 200) { i++ } }").unwrap();
-        let mut m = HashMap::new();
+        let mut m = Vars::default();
         assert!(e.run_in(&mut m, &NoEnvPublic, Some(0)).is_err());
     }
 
@@ -1367,7 +1503,7 @@ mod tests {
         let e = Expr::parse_with("queryAbs(1, 2, 3, t, d) + t * 10", &[]).err().unwrap();
         assert!(e.contains("Variable 't' is not bound"));
         let e = Expr::parse_with("t = -1; d = -1; queryAbs(1, 2, 3, t, d) + t * 10", &[]).unwrap();
-        let mut m = HashMap::new();
+        let mut m = Vars::default();
         assert_eq!(e.run_in(&mut m, &Env, None).unwrap(), 11.0);
         assert_eq!((m["t"], m["d"]), (1.0, 0.0));
     }
