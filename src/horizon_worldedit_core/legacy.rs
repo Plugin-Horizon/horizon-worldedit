@@ -1,4 +1,4 @@
-//! WorldEdit's legacy ids (`LegacyMapper`, its `legacy.json`): the numeric `id:data` of the blocks of Minecraft 1.12, which the
+//! WorldEdit's legacy ids (`LegacyMapper`, `legacy.json`): the numeric `id:data` of the blocks of Minecraft 1.12, which the
 //! expression variables `type` and `data` and the `query` functions speak, and `35:5`-style block names.
 
 use crate::horizon_worldedit_core::block::BlockState;
