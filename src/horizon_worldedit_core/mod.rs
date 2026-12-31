@@ -18,6 +18,7 @@ pub mod engine;
 pub mod fast;
 pub mod heightmap;
 pub mod legacy;
+mod legacy_data;
 pub mod nbt;
 pub mod ops;
 pub mod paste;

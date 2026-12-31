@@ -2,11 +2,12 @@
 //! expression variables `type` and `data` and the `query` functions speak, and `35:5`-style block names.
 
 use crate::horizon_worldedit_core::block::BlockState;
+use crate::horizon_worldedit_core::legacy_data::LEGACY_JSON;
 use crate::horizon_worldedit_core::world::{StateId, World};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::OnceLock;
 
-/// `(id, data, state text)` of every block of `legacy.json`, ordered by id and data.
+/// `(id, data, state text)` of every block of [`LEGACY_JSON`], ordered by id and data.
 fn entries() -> &'static Vec<(i32, i32, String)> {
     static ENTRIES: OnceLock<Vec<(i32, i32, String)>> = OnceLock::new();
     ENTRIES.get_or_init(|| {
@@ -14,7 +15,7 @@ fn entries() -> &'static Vec<(i32, i32, String)> {
         struct File {
             blocks: BTreeMap<String, String>,
         }
-        let file: File = serde_json::from_str(include_str!("legacy.json")).unwrap_or(File { blocks: BTreeMap::new() });
+        let file: File = serde_json::from_str(LEGACY_JSON).unwrap_or(File { blocks: BTreeMap::new() });
         let mut out: Vec<(i32, i32, String)> = file
             .blocks
             .into_iter()
